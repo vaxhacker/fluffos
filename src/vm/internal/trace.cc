@@ -111,7 +111,7 @@ const char* dump_trace(int how) {
       num_arg = -1;
       continue;
     }
-    switch (p[0].framekind & FRAME_MASK) {
+    switch (frame_kind(p[0].framekind)) {
       case FRAME_FUNCTION: {
         const char* fname;
         get_trace_details(trace_prog, p[0].fr.table_index, &fname, &num_arg, &num_local);
@@ -126,18 +126,15 @@ const char* dump_trace(int how) {
         outbuffer_t tmpbuf;
         svalue_t tmpval;
 
-        tmpbuf.real_size = 0;
-        tmpbuf.buffer = nullptr;
 
         tmpval.type = T_FUNCTION;
         tmpval.u.fp = p[0].fr.funp;
 
         svalue_to_string(&tmpval, &tmpbuf, 0, 0, 0);
 
-        dump_trace_line(tmpbuf.buffer, trace_prog->filename, trace_obj->obname,
+        dump_trace_line(tmpbuf.c_str(), trace_prog->filename, trace_obj->obname,
                         get_line_number(trace_pc, trace_prog));
 
-        FREE_MSTR(tmpbuf.buffer);
         num_arg = p[0].fr.funp->f.functional.num_arg;
         num_local = p[0].fr.funp->f.functional.num_local;
       } break;
@@ -167,11 +164,9 @@ const char* dump_trace(int how) {
         if (i) {
           debug_message(", ");
         }
-        outbuf_zero(&outbuf);
         svalue_to_string(&trace_fp[i], &outbuf, 0, 0, 0);
         /* don't need to fix length here */
-        debug_message("%s", outbuf.buffer);
-        FREE_MSTR(outbuf.buffer);
+        debug_message("%s", outbuf.c_str());
       }
       debug_message("]\n");
     }
@@ -184,11 +179,9 @@ const char* dump_trace(int how) {
         if (i) {
           debug_message(", ");
         }
-        outbuf_zero(&outbuf);
         svalue_to_string(&ptr[i], &outbuf, 0, 0, 0);
         /* no need to fix length */
-        debug_message("%s", outbuf.buffer);
-        FREE_MSTR(outbuf.buffer);
+        debug_message("%s", outbuf.c_str());
       }
       debug_message("]\n");
     }
@@ -221,7 +214,7 @@ array_t* get_svalue_trace() {
       /* frame pushed from driver context with no program running (e.g. the
        * FRAME_CATCH marker under a promise-reaction delivery) */
       m = allocate_mapping(1);
-      add_mapping_string(m, "function", ((p[0].framekind & FRAME_MASK) == FRAME_CATCH)
+      add_mapping_string(m, "function", (frame_kind(p[0].framekind) == FRAME_CATCH)
                                             ? "CATCH"
                                             : "<driver>");
       v->item[(p - &control_stack[0])].type = T_MAPPING;
@@ -229,7 +222,7 @@ array_t* get_svalue_trace() {
       continue;
     }
     m = allocate_mapping(6);
-    switch (p[0].framekind & FRAME_MASK) {
+    switch (frame_kind(p[0].framekind)) {
       case FRAME_FUNCTION:
         get_trace_details(p[1].prog, p[0].fr.table_index, &fname, &num_arg, &num_local);
         add_mapping_string(m, "function", fname);
@@ -246,16 +239,13 @@ array_t* get_svalue_trace() {
         outbuffer_t tmpbuf;
         svalue_t tmpval;
 
-        tmpbuf.real_size = 0;
-        tmpbuf.buffer = nullptr;
 
         tmpval.type = T_FUNCTION;
         tmpval.u.fp = p[0].fr.funp;
 
         svalue_to_string(&tmpval, &tmpbuf, 0, 0, 0);
 
-        add_mapping_string(m, "function", tmpbuf.buffer);
-        FREE_MSTR(tmpbuf.buffer);
+        add_mapping_string(m, "function", tmpbuf.c_str());
         num_arg = p[0].fr.funp->f.functional.num_arg;
         num_local = p[0].fr.funp->f.functional.num_local;
       } break;
@@ -295,7 +285,7 @@ array_t* get_svalue_trace() {
     v->item[(p - &control_stack[0])].u.map = m;
   }
   m = allocate_mapping(6);
-  switch (p[0].framekind & FRAME_MASK) {
+  switch (frame_kind(p[0].framekind)) {
     case FRAME_FUNCTION:
       get_trace_details(current_prog, p[0].fr.table_index, &fname, &num_arg, &num_local);
       add_mapping_string(m, "function", fname);
@@ -312,15 +302,12 @@ array_t* get_svalue_trace() {
       outbuffer_t tmpbuf;
       svalue_t tmpval;
 
-      tmpbuf.real_size = 0;
-      tmpbuf.buffer = nullptr;
 
       tmpval.type = T_FUNCTION;
       tmpval.u.fp = p[0].fr.funp;
 
       svalue_to_string(&tmpval, &tmpbuf, 0, 0, 0);
-      add_mapping_string(m, "function", tmpbuf.buffer);
-      FREE_MSTR(tmpbuf.buffer);
+      add_mapping_string(m, "function", tmpbuf.c_str());
       num_arg = p[0].fr.funp->f.functional.num_arg;
       num_local = p[0].fr.funp->f.functional.num_local;
     } break;

@@ -1,5 +1,6 @@
 #include <cstdio>
 #include "symbol.h"
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
 #include <string>
@@ -26,15 +27,28 @@ void symbol_start(const char* filename) {
   symbolfile.append(filename);
 
 #ifdef _WIN32
-  _mkdir(symbol_dir.c_str());
+  if (_mkdir(symbol_dir.c_str()) != 0 && errno != EEXIST) {
+    fprintf(stderr, "symbol: unable to create directory %s: %s\n", symbol_dir.c_str(),
+            strerror(errno));
+    return;
+  }
 #else
-  mkdir(symbol_dir.c_str(), 0700);
+  if (mkdir(symbol_dir.c_str(), 0700) != 0 && errno != EEXIST) {
+    fprintf(stderr, "symbol: unable to create directory %s: %s\n", symbol_dir.c_str(),
+            strerror(errno));
+    return;
+  }
 #endif
   for (size_t i = symbol_dir.length(); i < symbolfile.length(); i++) {
     if (symbolfile[i] == '/') symbolfile[i] = '#';
   }
 
   out = fopen(symbolfile.c_str(), "w");
+  if (out == nullptr) {
+    // Every symbol_record() silently no-ops without this; say so once.
+    fprintf(stderr, "symbol: unable to open %s for writing: %s\n", symbolfile.c_str(),
+            strerror(errno));
+  }
 }
 
 void symbol_end() {

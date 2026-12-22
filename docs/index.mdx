@@ -1,5 +1,5 @@
 ---
-title: FluffOS — MudOS successor, LPMUD driver, LPC language
+title: MudOS Successor, LPMUD Driver & LPC Language
 slug: /
 description: FluffOS is the actively maintained MudOS successor — an LPMUD driver with an LPC compiler and VM (Telnet, WebSocket, TLS). Docs for LPC, efuns, and mudlibs.
 keywords:
@@ -23,11 +23,16 @@ Looking up **MudOS**, **LPMUD**, or **LPC**? Start with
 [MudOS, LPMUD, and LPC](/lpmud).
 
 It is **not** a complete game. A **mudlib** — a tree of LPC files — is the
-game. Pick one (Dead Souls, Lima, 泥潭, 侠客行, or anything in
-[fluffos/mudlibs](https://github.com/fluffos/mudlibs)), then point the driver at it.
+game. Try 285+ classic English and Chinese mudlibs in your browser at
+[mudlibs.fluffos.info](https://mudlibs.fluffos.info/) (Dead Souls, Discworld,
+Lima, 泥潭, 侠客行, …), or clone one from
+[fluffos/mudlibs](https://github.com/fluffos/mudlibs) and point the driver at it.
 
 :::tip[Get a mud running]
 **Humans:** [Pick a mudlib and boot it](/start).
+
+**Play right now:** [mudlibs.fluffos.info](https://mudlibs.fluffos.info/) —
+285+ classic mudlibs running directly in your browser (WebAssembly, no install).
 
 **Language models:** [https://www.fluffos.info/llm](https://www.fluffos.info/llm)
 — the assistant must **ask which lib** before cloning.
@@ -73,6 +78,17 @@ split. **LPC** is the language. Glossary: [MudOS, LPMUD, and LPC](/lpmud).
       </div>
       <div className="card__footer">
         <a className="button button--primary button--block" href="/start">Onboarding</a>
+      </div>
+    </div>
+  </div>
+  <div className="col col--4 margin-bottom--lg">
+    <div className="card" style={{height: '100%'}}>
+      <div className="card__header"><h3>Play mudlibs</h3></div>
+      <div className="card__body">
+        Try 285+ classic English &amp; Chinese mudlibs (Dead Souls, Discworld, Lima, 侠客行, 风云, 泥潭) in WebAssembly — no install.
+      </div>
+      <div className="card__footer">
+        <a className="button button--primary button--block" href="https://mudlibs.fluffos.info/">Mudlib Museum</a>
       </div>
     </div>
   </div>
@@ -174,6 +190,7 @@ split. **LPC** is the language. Glossary: [MudOS, LPMUD, and LPC](/lpmud).
 - SHA-512 crypt by default; SQLite, MySQL, and PostgreSQL; async file and DB I/O.
 - Native promises and `async` / `await` in LPC.
 - Hot reload: `recompile_object()` updates a live program and its clones.
+- Built-in [LPC debugger](/concepts/general/debugger) (plain-TCP DAP) with the [`lpcdbg`](/cli/lpcdbg) terminal and `gdb -tui`-style client.
 - 64-bit LPC `int` (always) and `float` as C `double`.
 - MudOS-compatible mudlibs still run; upgrade from v2017 rather than staying there.
 

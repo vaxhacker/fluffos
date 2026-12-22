@@ -86,6 +86,24 @@ if(${GTEST_FOUND})
   add_executable(strutils_tests test_strutils.cc)
   target_link_libraries(strutils_tests PRIVATE ${FLUFFOS_LINK} ${FLUFFOS_GTEST_LIBS})
 
+  if(NOT EMSCRIPTEN)
+    add_executable(debugger_tests test_debugger.cc)
+    target_link_libraries(debugger_tests PRIVATE ${FLUFFOS_LINK} ${FLUFFOS_GTEST_LIBS})
+    target_compile_definitions(debugger_tests PRIVATE -DTESTSUITE_DIR="${CMAKE_SOURCE_DIR}/testsuite")
+
+    add_executable(lpcdbg_tests test_lpcdbg.cc)
+    target_link_libraries(lpcdbg_tests PRIVATE liblpcdbg ${FLUFFOS_GTEST_LIBS})
+  endif()
+
+  add_executable(file_tests test_file.cc)
+  target_link_libraries(file_tests PRIVATE ${FLUFFOS_LINK} ${FLUFFOS_GTEST_LIBS})
+
+  add_executable(baseutils_tests test_baseutils.cc)
+  target_link_libraries(baseutils_tests PRIVATE ${FLUFFOS_LINK} ${FLUFFOS_GTEST_LIBS})
+
+  add_executable(lru_cache_tests test_lru_cache.cc)
+  target_link_libraries(lru_cache_tests PRIVATE ${FLUFFOS_LINK} ${FLUFFOS_GTEST_LIBS})
+
   # Scratchpad-vs-malloc micro-benchmark: proves the compile arena beats
   # heap allocation for the compiler's allocation patterns. Timing-based,
   # so it is NOT registered with ctest -- run manually (RelWithDebInfo):
@@ -106,5 +124,12 @@ if(${GTEST_FOUND})
   gtest_discover_tests(compiler_tests DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(lexer_tests DISCOVERY_TIMEOUT 60)
   gtest_discover_tests(strutils_tests DISCOVERY_TIMEOUT 60)
+  if(NOT EMSCRIPTEN)
+    gtest_discover_tests(debugger_tests DISCOVERY_TIMEOUT 60)
+    gtest_discover_tests(lpcdbg_tests DISCOVERY_TIMEOUT 60)
+  endif()
+  gtest_discover_tests(file_tests DISCOVERY_TIMEOUT 60)
+  gtest_discover_tests(baseutils_tests DISCOVERY_TIMEOUT 60)
+  gtest_discover_tests(lru_cache_tests DISCOVERY_TIMEOUT 60)
 endif()
 

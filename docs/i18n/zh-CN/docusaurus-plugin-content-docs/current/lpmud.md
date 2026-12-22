@@ -1,9 +1,12 @@
 ---
-title: MudOS、LPMUD 与 LPC
+title: MudOS 后继 FluffOS — LPMUD 驱动下载、LPC 文档与在线试玩
+sidebar_label: MudOS、LPMUD、LPC
 slug: /lpmud
-description: FluffOS 是仍在维护的 MudOS 后继——编译并运行 LPC 的 LPMUD 驱动。解释 MudOS、LPMUD、LPC，以及怎么开始。
+description: 寻找 MudOS？FluffOS 是持续维护的 MudOS 后继驱动，兼容原有 mudlib 并支持 UTF-8/WebSocket/TLS。获取源码文档，或免安装浏览器试玩 285+ 经典 LPMUD。
 keywords:
   - MudOS
+  - MudOS 下载
+  - MudOS 后继
   - LPMUD
   - LPMud
   - LPC
@@ -16,8 +19,8 @@ keywords:
 **LPC** 编译器与虚拟机，外加 Telnet / WebSocket / TLS。已有的 MudOS
 mudlib 仍能跑。
 
-本页是术语表。要启动游戏：[先选 mudlib](start)。语言：[LPC](lpc/)。
-助手：[/llm](llm)。
+本页是术语表。免安装试玩 285+ 经典 LPMUD 游戏：[mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/)。
+本机启动：[先选 mudlib](/start)。语言：[LPC](/lpc/)。助手：[/llm](/llm)。
 
 ## 什么是 LPMUD？
 
@@ -44,7 +47,7 @@ TLS、异步数据库、Promise / `async` / `await`，以及现在的 CMake 构�
 |---|---|
 | MudOS 下载 / 源码 | [github.com/fluffos/fluffos](https://github.com/fluffos/fluffos) |
 | MudOS 文档 | 本站：[https://www.fluffos.info](https://www.fluffos.info) |
-| MudOS 和 FluffOS | 同一谱系。仍在发版的是 FluffOS。 |
+| MudOS 和 FluffOS | 同一谱系。仍在维护更新的是 FluffOS —— 详见 [驱动对比与 MudOS 迁移](/mudos-migration)。 |
 
 ## 什么是 LPC？
 
@@ -57,8 +60,8 @@ TLS、异步数据库、Promise / `async` / `await`，以及现在的 CMake 构�
 - 可以在游戏运行时更新对象
 - 驱动提供 **efun**（内置函数），并调用 **apply**（如 `create()`、`heart_beat()`）
 
-本站写的就是 FluffOS 这一支 LPC：[语言](lpc/)、[efun](efun/)、[apply](apply/)。
-编辑器：[开发环境](lpc/dev-environment)。
+本站写的就是 FluffOS 这一支 LPC：[语言](/lpc/)、[efun](/efun/)、[apply](/apply/)。
+编辑器：[开发环境](/lpc/dev-environment)。
 
 ## 三者怎么叠在一起
 
@@ -77,10 +80,11 @@ flowchart LR
 
 ## 从这里开始
 
-- **跑起来：**[从零到一个能连上的 MUD](start)
-- **语言：**[LPC](lpc/) · [efun](efun/) · [apply](apply/)
-- **从 MudOS 升级：**在 `master` 上 [从源码构建](build)，再把配置指向你的 mudlib。不要留在 v2017。
-- **组织地图：**[生态](ecosystem)
+- **浏览器免安装试玩：**[mudlibs.fluffos.info](https://mudlibs.fluffos.info/zh/) — 285+ 经典中英文 Mudlib（侠客行、风云、泥潭、Dead Souls、Discworld、Lima、LPmud 2.4.5 …）
+- **跑起来：**[从零到一个能连上的 MUD](/start)
+- **语言：**[LPC](/lpc/) · [efun](/efun/) · [apply](/apply/)
+- **从 MudOS 升级：**参考 [驱动对比与 MudOS 迁移](/mudos-migration) 并在 `master` 上 [从源码构建](/build)，再把配置指向你的 mudlib。不要留在 v2017。
+- **组织地图：**[生态](/ecosystem)
 
 ## 常见问题
 
@@ -91,4 +95,4 @@ flowchart LR
 通常可以。用当前 `master`。较老的树可能要改配置和少量 LPC。
 
 **LPC 规范在哪？**
-[https://www.fluffos.info/lpc/](https://www.fluffos.info/lpc/)（或本站中文 [LPC](lpc/)）。
+[https://www.fluffos.info/lpc/](https://www.fluffos.info/lpc/)（或本站中文 [LPC](/lpc/)）。

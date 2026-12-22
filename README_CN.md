@@ -142,7 +142,7 @@ FluffOS 支持多个目标平台。请根据您的部署目标选择对应的方
 ```bash
 sudo apt update
 sudo apt install -y build-essential autoconf automake bison expect \
-  libmysqlclient-dev libpcre3-dev libpq-dev libsqlite3-dev \
+  libmysqlclient-dev libpcre2-dev libpq-dev libsqlite3-dev \
   libssl-dev libtool libz-dev telnet libgtest-dev libjemalloc-dev \
   pkg-config libffi-dev libdw-dev libbz2-dev
 ```
@@ -163,7 +163,7 @@ make -j$(nproc) install
 
 **1. 安装依赖（Homebrew）：**
 ```bash
-brew install cmake pkg-config pcre libgcrypt openssl jemalloc icu4c \
+brew install cmake pkg-config pcre2 libgcrypt openssl jemalloc icu4c \
   mysql sqlite3 googletest libffi
 ```
 
@@ -184,9 +184,9 @@ make -j$(nproc) install
 ```bash
 pacman --noconfirm -S --needed \
   git mingw-w64-x86_64-toolchain mingw-w64-x86_64-cmake \
-  mingw-w64-x86_64-zlib mingw-w64-x86_64-pcre \
+  mingw-w64-x86_64-zlib mingw-w64-x86_64-pcre2 \
   mingw-w64-x86_64-icu mingw-w64-x86_64-sqlite3 \
-  mingw-w64-x86_64-jemalloc mingw-w64-x86_64-gtest \
+  mingw-w64-x86_64-gtest \
   mingw-w64-x86_64-pkgconf mingw-w64-x86_64-libffi \
   bison make
 ```
@@ -194,7 +194,7 @@ pacman --noconfirm -S --needed \
 **2. 编译：**
 ```bash
 mkdir build && cd build
-cmake -G "MSYS Makefiles" -DMARCH_NATIVE=OFF -DPACKAGE_CRYPTO=OFF -DPACKAGE_DB_MYSQL="" -DPACKAGE_DB_SQLITE=1 ..
+cmake -G "MSYS Makefiles" -DMARCH_NATIVE=OFF -DUSE_JEMALLOC=OFF -DPACKAGE_CRYPTO=OFF -DPACKAGE_DB_MYSQL="" -DPACKAGE_DB_SQLITE=1 ..
 make -j$(nproc) install
 ```
 
@@ -230,7 +230,7 @@ git clone https://github.com/fluffos/fluffos ~/fluffos
 apk add --no-cache linux-headers gcc g++ clang-dev make cmake bash \
   mariadb-dev mariadb-static postgresql-dev sqlite-dev sqlite-static \
   openssl-dev openssl-libs-static zlib-dev zlib-static icu-dev icu-static \
-  pcre-dev bison git musl-dev libelf-static elfutils-dev \
+  pcre2-dev bison git musl-dev libelf-static elfutils-dev \
   pkgconf libffi-dev zstd-static bzip2-static xz-static
 ```
 

@@ -19,6 +19,7 @@ set(PACKAGE_DB_MYSQL "1" CACHE STRING "DB Type for Mysql")
 set(PACKAGE_DB_POSTGRESQL "" CACHE STRING "DB Type for POSTGRESQL")
 set(PACKAGE_DB_SQLITE "" CACHE STRING "DB Type for SQLITE")
 set(PACKAGE_DB_DEFAULT_DB "1" CACHE STRING "Default DB Handle")
+option(PACKAGE_DEBUGGER "LPC source-level debugger efuns (debug_break, debugger_attached)" ON)
 option(PACKAGE_DEVELOP "compress package" ON)
 option(PACKAGE_MATH "math package" ON)
 option(PACKAGE_MATRIX "matrix package" ON)
@@ -60,13 +61,13 @@ if (EMSCRIPTEN)
   set(PACKAGE_FFI OFF)       # libffi/dlopen
   set(PACKAGE_HTTP OFF)      # libwebsockets / native network
   set(PACKAGE_SOCKETS OFF)   # BSD sockets
-  # pcre stays ON: build-deps.sh cross-builds a static libpcre into the
+  # pcre stays ON: build-deps.sh cross-builds a static libpcre2-8 into the
   # wasm-deps prefix, which CMAKE_FIND_ROOT_PATH below lets FindPCRE see.
   set(MARCH_NATIVE OFF)
   set(USE_JEMALLOC OFF)
   set(STATIC OFF)
 
-  # Cross-built static ICU + PCRE (see tools/wasm/build-deps.sh).
+  # Cross-built static ICU + PCRE2 (see tools/wasm/build-deps.sh).
   set(FLUFFOS_WASM_DEPS "/opt/wasm-deps" CACHE PATH
       "Prefix containing wasm-built static ICU/PCRE")
   list(APPEND CMAKE_FIND_ROOT_PATH "${FLUFFOS_WASM_DEPS}")
@@ -157,6 +158,8 @@ if (${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU" OR ${CMAKE_CXX_COMPILER_ID} STREQUAL
     "-Wextra"
     "-Wformat"
     "-Werror=format-security"
+    # An efun returning Value must return one on every path.
+    "-Werror=return-type"
     $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>
     # Turn off some warnings from GCC.
     "-Wno-unknown-warning-option"
@@ -276,6 +279,17 @@ endif ()
 if (NOT EMSCRIPTEN)
   find_package(OpenSSL 1.0.1 COMPONENTS SSL REQUIRED)
   include_directories(AFTER SYSTEM ${OPENSSL_INCLUDE_DIR})
+  # Windows links OpenSSL statically, and FindOpenSSL adds no system
+  # libraries to OPENSSL_LIBRARIES there. libcrypto.a needs ws2_32 and crypt32,
+  # and from OpenSSL 4 also bcrypt (BCryptGenRandom). libwebsockets links its
+  # configure probes against OPENSSL_LIBRARIES: when they fail to link it
+  # turns features off and substitutes its own EVP_MD_CTX_free, which does not
+  # compile against OpenSSL 4's headers.
+  if (WIN32)
+    list(APPEND OPENSSL_LIBRARIES ws2_32 crypt32 bcrypt)
+    set_property(TARGET OpenSSL::Crypto APPEND PROPERTY INTERFACE_LINK_LIBRARIES
+                 ws2_32 crypt32 bcrypt)
+  endif ()
 endif ()
 
 set(ICU_DEBUG ON)
@@ -555,8 +569,20 @@ if (FLEX_FOUND AND NOT FLEX_VERSION VERSION_LESS FLUFFOS_PINNED_FLEX_VERSION)
 endif()
 if (FLUFFOS_FLEX_REGEN)
   message(STATUS "FLEX: ${FLEX_VERSION} (committed files pinned at ${FLUFFOS_PINNED_FLEX_VERSION})")
+  set(_fluffos_lexer_input "${CMAKE_CURRENT_SOURCE_DIR}/compiler/internal/lexer.l")
+  if (NOT FLEX_VERSION VERSION_LESS "2.6.5")
+    # flex 2.6.5+ sizes yytext from `%option yylmax` (default BUFSIZ, only
+    # 1024 on macOS) and ignores lexer.l's `#define YYLMAX 65536`; 2.6.4
+    # rejects the option. Scan a copy that sets it -- see the script.
+    set(_fluffos_lexer_input "${CMAKE_CURRENT_BINARY_DIR}/lexer.l")
+    add_custom_command(
+      OUTPUT  "${_fluffos_lexer_input}"
+      COMMAND "${CMAKE_COMMAND}" -D FILE_IN="${CMAKE_CURRENT_SOURCE_DIR}/compiler/internal/lexer.l" -D FILE_OUT="${_fluffos_lexer_input}" -D YYLMAX=65536 -P "${CMAKE_SOURCE_DIR}/cmake/lexer_yylmax.cmake"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/internal/lexer.l" "${CMAKE_SOURCE_DIR}/cmake/lexer_yylmax.cmake"
+    )
+  endif()
   FLEX_TARGET(LpcLexer
-    "${CMAKE_CURRENT_SOURCE_DIR}/compiler/internal/lexer.l"
+    "${_fluffos_lexer_input}"
     "${CMAKE_CURRENT_BINARY_DIR}/lexer.autogen.cc"
     COMPILE_FLAGS "-Ca"
   )
@@ -631,12 +657,14 @@ set(SRC
   "vm/internal/base/debug.cc"
   "vm/internal/base/function.cc"
   "vm/internal/base/interpret.cc"
+  "vm/internal/base/efun_args.cc"
   "vm/internal/base/mapping.cc"
   "vm/internal/base/object.cc"
   "vm/internal/base/program.cc"
   "vm/internal/base/promise.cc"
   "vm/internal/base/svalue.cc"
   "vm/internal/apply.cc"
+  "vm/internal/hooks.cc"
   "vm/internal/eval_limit.cc"
   "vm/internal/posix_timers.cc"
   "vm/internal/master.cc"
@@ -655,6 +683,7 @@ if (EMSCRIPTEN)
     "wasm/backend_wasm.cc"        # host-driven tick loop
     "wasm/comm_wasm.cc"           # JS byte transport (the page is the peer)
     "wasm/crash_handler_wasm.cc"  # traps reported by the JS host
+    "debugger/debugger_stub.cc"   # no debugger transport in the browser (yet)
     )
 else ()
   list(APPEND SRC
@@ -662,9 +691,15 @@ else ()
     "net/transport_libevent.cc"
     "net/tls.cc"
     "net/websocket.cc"
+    "net/ws_common.cc"
     "net/ws_ascii.cc"
     "net/ws_telnet.cc"
     "base/internal/crash_handler.cc"
+    "debugger/debug_server.cc"    # DAP debug server for LPC
+    "debugger/transport_tcp.cc"
+    "debugger/breakpoints.cc"
+    "debugger/inspect.cc"
+    "debugger/eval.cc"
     )
 endif ()
 
@@ -852,6 +887,23 @@ else ()
   add_executable(lpcshell "main_lpcshell.cc")
   target_link_libraries(lpcshell PUBLIC ${FLUFFOS_LINK})
 
+  add_library(liblpcdbg STATIC
+    "lpcdbg/dap_client.cc"
+    "lpcdbg/syntax.cc"
+    "lpcdbg/session.cc"
+    "lpcdbg/tui.cc"
+  )
+  target_include_directories(liblpcdbg PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(liblpcdbg PUBLIC event_core_static)
+  if (WIN32)
+    target_link_libraries(liblpcdbg PUBLIC ws2_32)
+  else ()
+    target_link_libraries(liblpcdbg PUBLIC event_pthreads_static Threads::Threads)
+  endif ()
+
+  add_executable(lpcdbg "main_lpcdbg.cc")
+  target_link_libraries(lpcdbg PRIVATE liblpcdbg)
+
   add_executable(symbol "main_symbol.cc")
   target_link_libraries(symbol PUBLIC ${FLUFFOS_LINK})
 
@@ -885,7 +937,7 @@ print_target_properties(driver)
 install(TARGETS ${GENERATED_DOCS}
         RUNTIME DESTINATION bin)
 
-install(TARGETS driver lpcc lpcshell symbol o2json json2o
+install(TARGETS driver lpcc lpcshell lpcdbg symbol o2json json2o
   RUNTIME DESTINATION bin)
 
 # LPC stdlib files

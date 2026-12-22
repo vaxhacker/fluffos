@@ -39,7 +39,10 @@
 #define __FFI_ALLOWED_LIBRARIES__ CFG_STR(16)
 #define __OS_ENV_READABLE__ CFG_STR(17)
 #define __OS_ENV_WRITABLE__ CFG_STR(18)
-#define __HTTP_ALLOWED_HOSTS__ CFG_STR(19)
+#define __RC_DEBUGGER_ADDRESS__ CFG_STR(19)
+#define __RC_DEBUGGER_PASSWORD__ CFG_STR(20)
+// Ours, at the far end so that new upstream settings never land on them.
+#define __HTTP_ALLOWED_HOSTS__ CFG_STR(200)
 
 #define RC_LAST_CONFIG_STR CFG_STR(255)
 /*
@@ -120,8 +123,17 @@
 #define __RC_MAX_SUSPENDED_ASYNC__ CFG_INT(66)
 #define __RC_ASYNC_DRAIN_EVAL_BUDGET__ CFG_INT(67)
 #define __RC_MAX_PENDING_DELIVERIES__ CFG_INT(68)
-#define __HTTP_DEFAULT_TIMEOUT__ CFG_INT(69)
-#define __HTTP_MAX_BODY__ CFG_INT(70)
+#define __RC_HOOKS_ENABLED__ CFG_INT(69)
+#define __RC_HOOK_EVAL_COST__ CFG_INT(70)
+#define __RC_HOOK_MAX_ERRORS__ CFG_INT(71)
+#define __RC_HOOK_MAX_ATTACHMENTS__ CFG_INT(72)
+#define __RC_HOOK_MAX_ROWS__ CFG_INT(73)
+#define __RC_HOOK_MAX_DEFERRED__ CFG_INT(74)
+#define __RC_RECLAIM_SLICE_BUDGET__ CFG_INT(75)
+#define __RC_DEBUGGER_PORT__ CFG_INT(76)
+// Ours, at the far end so that new upstream settings never land on them.
+#define __HTTP_DEFAULT_TIMEOUT__ CFG_INT(200)
+#define __HTTP_MAX_BODY__ CFG_INT(201)
 
 #define RC_LAST_CONFIG_INT CFG_INT(255)
 #endif /* RUNTIME_CONFIG_H */

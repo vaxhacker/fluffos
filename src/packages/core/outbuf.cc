@@ -2,16 +2,10 @@
 
 #include "packages/core/outbuf.h"
 
-void outbuf_push(outbuffer_t* outbuf) {
-  STACK_INC;
-  sp->type = T_STRING;
-  if (outbuf && outbuf->buffer) {
-    outbuf->buffer = extend_string(outbuf->buffer, outbuf->real_size);
-
-    sp->subtype = STRING_MALLOC;
-    sp->u.string = outbuf->buffer;
-  } else {
-    sp->subtype = STRING_CONSTANT;
-    sp->u.string = "";
+vm::Value outbuf_value(outbuffer_t* outbuf) {
+  char* const s = outbuf ? outbuf->release() : nullptr;
+  if (s) {
+    return vm::Value::str_malloced(s);
   }
+  return vm::Value::str_constant("");
 }

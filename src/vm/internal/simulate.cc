@@ -25,9 +25,12 @@
 #include "interactive.h"  // for interactive_t, FIXME
 #include "vm/internal/apply.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 #include "vm/internal/base/debug.h"
+#include "vm/internal/hooks.h"
 #include "vm/internal/master.h"
 #include "vm/internal/otable.h"
+#include "debugger/debug_hook.h"
 #include "vm/internal/simul_efun.h"
 #include "compiler/internal/compiler.h"  // for compiler_next_load_reason
 #include "compiler/internal/lexer.h"     // for total_lines, FIXME
@@ -37,6 +40,7 @@
 #include "packages/core/ed.h"
 #include "packages/core/file.h"
 #include "packages/core/heartbeat.h"
+#include "packages/core/reclaim.h"
 #ifdef PACKAGE_ASYNC
 #include "packages/async/async.h"
 #endif
@@ -55,7 +59,7 @@ void db_cleanup(void);  // FIXME
 #ifdef PACKAGE_EXTERNAL
 #include "packages/external/external.h"
 #endif
-#ifdef PACKAGE_SOCKETS
+#if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
 #include "packages/sockets/socket_efuns.h"
 #endif
 #ifdef PACKAGE_UIDS
@@ -118,12 +122,14 @@ void shutdownMudOS(int exit_code) {
   // queue, or those reactions (and any parked coroutine they own) leak
   // into the dead queue at exit.
   clear_call_outs();
+  hooks_clear(); /* no detach callbacks at shutdown */
   // Same ordering constraint as jsbridge above: drop queued promise
   // deliveries before their drain event is discarded by
   // clear_tick_events(). promise_cleanup() also latches the queue shut, so
   // any later settle frees its reaction instead of queueing it.
   promise_cleanup();
   shutdown_external_ports();
+  lpc_debugger_shutdown();
 
 #if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
   lpc_socks_closeall();
@@ -153,6 +159,23 @@ static int num_objects_this_thread = 0;
 #ifndef NO_ENVIRONMENT
 static object_t* restrict_destruct;
 #endif
+
+object_t* hook_get_restrict_destruct() {
+#ifdef NO_ENVIRONMENT
+  return nullptr;
+#else
+  return restrict_destruct;
+#endif
+}
+void hook_set_restrict_destruct(object_t* ob) {
+#ifndef NO_ENVIRONMENT
+  restrict_destruct = ob;
+#else
+  (void)ob;
+#endif
+}
+int hook_get_num_objects_this_thread() { return num_objects_this_thread; }
+void hook_set_num_objects_this_thread(int n) { num_objects_this_thread = n; }
 
 object_t *obj_list, *obj_list_destruct;
 #ifdef DEBUG
@@ -482,10 +505,11 @@ object_t* load_object(const char* lname, int callcreate) {
     error("Inherit chain too deep: > %d when trying to load '%s'.\n", inherit_chain_size, lname);
   }
 
-  const char* pname = check_valid_path(lname, master_ob, "load_object", 0);
-  if (!pname) {
+  vm::Value pnamev = check_valid_path(lname, master_ob, "load_object", 0);
+  if (!pnamev.is(T_STRING)) {
     error("Read access denied.\n");
   }
+  const char* pname = pnamev->u.string;
 #ifdef PACKAGE_UIDS
   if (current_object && current_object->euid == nullptr) {
     error("Can't load objects when no effective user.\n");
@@ -663,11 +687,12 @@ object_t* load_object(const char* lname, int callcreate) {
   }
   obj_list = ob;
   ObjectTable::instance().insert(ob->obname, ob); /* add name to fast object lookup table */
+  lpc_debugger_on_program_loaded(ob->prog);
   save_command_giver(command_giver);
   push_object(ob);
   mret = apply_master_ob(APPLY_VALID_OBJECT, 1);
-  if (mret && !MASTER_APPROVED(mret, "valid_object")) {
-    destruct_object(ob);
+  if (mret && !master_approved(mret, "valid_object")) {
+    destruct_object(ob, "refused");
     error("master object: %s() denied permission to load '/%s'.\n",
           applies_table[APPLY_VALID_OBJECT], name);
   }
@@ -785,12 +810,13 @@ object_t* load_object_from_source(const std::string& source, const char* virtual
   }
   obj_list = ob;
   ObjectTable::instance().insert(ob->obname, ob);
+  lpc_debugger_on_program_loaded(ob->prog);
 
   save_command_giver(command_giver);
   push_object(ob);
   svalue_t* mret = apply_master_ob(APPLY_VALID_OBJECT, 1);
-  if (mret && !MASTER_APPROVED(mret, "valid_object")) {
-    destruct_object(ob);
+  if (mret && !master_approved(mret, "valid_object")) {
+    destruct_object(ob, "refused");
     restore_command_giver();
     error("master object: %s() denied permission to load in-memory object '/%s'.\n",
           applies_table[APPLY_VALID_OBJECT], virtual_name);
@@ -868,6 +894,9 @@ int recompile_object(object_t* target) {
       error("recompile_object: '/%s' is currently executing.\n", target->obname);
     }
   }
+  if (hooks_suspended_frame_uses_prog(old_prog)) {
+    error("recompile_object: '/%s' is currently executing (suspended stack).\n", target->obname);
+  }
   for (object_t* ob = obj_list; ob; ob = ob->next_all) {
     if (ob->prog == old_prog && replace_program_pending(ob)) {
       error("recompile_object: '/%s' has a pending replace_program().\n", ob->obname);
@@ -882,11 +911,11 @@ int recompile_object(object_t* target) {
     obbase[sizeof obbase - 1] = 0;
   }
 
-  const char* pname = check_valid_path(obname.c_str(), target, "recompile_object", 0);
-  if (!pname) {
+  vm::Value pnamev = check_valid_path(obname.c_str(), target, "recompile_object", 0);
+  if (!pnamev.is(T_STRING)) {
     error("recompile_object: read access denied for '/%s'.\n", obname.c_str());
   }
-  std::string source_path(pname);
+  std::string source_path(pnamev->u.string);
 
   in_recompile_object = true;
   // error() throws, so the flag must reset on every path.
@@ -990,6 +1019,10 @@ int recompile_object(object_t* target) {
     old_index[i] = find_global_variable(old_prog, names[i], &vtype, 0);
   }
 
+  // Bind source breakpoints into the new program BEFORE any object runs it,
+  // so a breakpoint in a global initializer can stop the __INIT below.
+  lpc_debugger_on_program_loaded(new_prog);
+
   // Snapshot the update set first: __INIT below runs arbitrary LPC that
   // may load/destruct objects and reshuffle obj_list.
   std::vector<object_t*> targets;
@@ -1022,6 +1055,10 @@ int recompile_object(object_t* target) {
     reference_prog(new_prog, "recompile_object");
     ob->prog = new_prog;
     ob->prog_generation++;
+    // Re-resolve this object's named local-function pointers against the new
+    // program now, before its __INIT (or anything else) can evaluate a
+    // reference and mint a second pointer for the same function.
+    refresh_named_funps(ob);
     ob->variables = allocate_object_variables(new_n);
     tot_alloc_object_size +=
         ((new_n ? new_n : 1) - (old_n ? old_n : 1)) * static_cast<int>(sizeof(svalue_t));
@@ -1081,6 +1118,10 @@ int recompile_object(object_t* target) {
       } else {
         ob->flags &= ~O_WILL_CLEAN_UP;
       }
+      // ...and re-arm reset the way load_object does: a reset attempt clears
+      // O_WILL_RESET once it finds no reset(), so a program that gains one
+      // on reload was never reset again.
+      ob->flags |= O_WILL_RESET;
 #ifdef NO_ADD_ACTION
       if (function_exists(APPLY_CATCH_TELL, ob, 1) ||
           function_exists(APPLY_RECEIVE_MESSAGE, ob, 1)) {
@@ -1094,6 +1135,12 @@ int recompile_object(object_t* target) {
     object_t* tmp = ob;
     free_object(&tmp, "recompile_object");
   }
+
+  // And again now that the targets have dropped the old program: its
+  // addresses died with it (deallocate_program()), and a line resolved while
+  // both programs were alive may have come from the old code. The client is
+  // told about any breakpoint whose binding changed.
+  lpc_debugger_on_program_loaded(new_prog);
 
   // Drop the compile's own reference; the updated objects hold theirs.
   free_prog(&new_prog);
@@ -1206,10 +1253,9 @@ object_t* environment(svalue_t* arg) {
  */
 
 #ifdef F_PRESENT
-static object_t* object_present2(const char* /*str*/, object_t* /*ob*/);
+static object_t* object_present2(svalue_t* /*v*/, object_t* /*ob*/);
 
 object_t* object_present(svalue_t* v, object_t* ob) {
-  svalue_t* ret;
   object_t* ret_ob;
   int specific = 0;
 
@@ -1234,7 +1280,7 @@ object_t* object_present(svalue_t* v, object_t* ob) {
     }
     return nullptr;
   }
-  ret_ob = object_present2(v->u.string, ob->contains);
+  ret_ob = object_present2(v, ob->contains);
   if (ret_ob) {
     return ret_ob;
   }
@@ -1242,8 +1288,7 @@ object_t* object_present(svalue_t* v, object_t* ob) {
     return nullptr;
   }
   if (ob->super) {
-    push_svalue(v);
-    ret = apply(APPLY_ID, ob->super, 1, ORIGIN_DRIVER);
+    vm::CallResult ret = vm::Call(vm::Value::copy(v)).apply(APPLY_ID, ob->super, ORIGIN_DRIVER);
     /* The id() apply runs arbitrary LPC: it may destruct ob itself, which
        sets ob->super to nullptr (destruct_object), or destruct the
        environment. */
@@ -1253,7 +1298,7 @@ object_t* object_present(svalue_t* v, object_t* ob) {
     if (APPLY_SAYS_YES(ret)) {
       return ob->super;
     }
-    return object_present2(v->u.string, ob->super->contains);
+    return object_present2(v, ob->super->contains);
   }
   return nullptr;
 }
@@ -1261,9 +1306,8 @@ object_t* object_present(svalue_t* v, object_t* ob) {
 // id(str) returns true, return that object.
 // If string is in format of "xxx 1", then look for the <digits>-th
 // object that id("xx") returns true.
-static object_t* object_present2(const char* str, object_t* ob) {
-  svalue_t* ret;
-
+static object_t* object_present2(svalue_t* v, object_t* ob) {
+  const char* const str = v->u.string;
   const char* name = nullptr;
   int namelen = 0, count = 0;
 
@@ -1287,13 +1331,15 @@ static object_t* object_present2(const char* str, object_t* ob) {
     }
   }
 
-  for (; ob; ob = ob->next_inv) {
-    char* str_to_push = new_string(namelen, "object_present2");
-    memcpy(str_to_push, name, namelen);
-    str_to_push[namelen] = 0;
-    push_malloced_string(str_to_push);
+  /* The name every id() is asked about, shared by all the calls: the
+   * argument itself, or one copy of it without the trailing count. */
+  vm::Value const id_name = static_cast<size_t>(namelen) == SVALUE_STRLEN(v)
+                                ? vm::Value::copy(v)
+                                : vm::Value::str_copy(std::string_view(name, namelen));
 
-    ret = apply(APPLY_ID, ob, 1, ORIGIN_DRIVER);
+  for (; ob; ob = ob->next_inv) {
+    vm::CallResult ret =
+        vm::Call(vm::Value::copy(id_name.get())).apply(APPLY_ID, ob, ORIGIN_DRIVER);
     if (ob->flags & O_DESTRUCTED) {
       return nullptr;
     }
@@ -1321,59 +1367,69 @@ static void fix_object_names() {
  * Remove an object. It is first moved into the destruct list, and
  * not really destructed until later. (see destruct2()).
  */
-void destruct_object(object_t* ob) {
+#ifndef NO_ENVIRONMENT
+/* Take ob out of its environment's inventory (and its light and sentences
+ * with it); runs no LPC. */
+static void unlink_from_environment(object_t* ob) {
   object_t** pp;
+
+  if (ob->super) {
+#ifndef NO_LIGHT
+    add_light(ob->super, -ob->total_light);
+#endif
+    remove_sent(ob->super, ob);
+    remove_sent(ob, ob->super);
+    for (pp = &ob->super->contains; *pp;) {
+      remove_sent(*pp, ob);
+      if (*pp != ob) {
+        remove_sent(ob, *pp);
+        pp = &(*pp)->next_inv;
+      } else {
+        *pp = (*pp)->next_inv;
+      }
+    }
+  }
+  ob->super = nullptr;
+  ob->next_inv = nullptr;
+}
+#endif
+
+void destruct_object(object_t* ob, const char* cause) {
 // int removed;
 #ifndef NO_ENVIRONMENT
-  object_t* super;
   object_t* save_restrict_destruct = restrict_destruct;
 
   if (restrict_destruct && restrict_destruct != ob) {
     error("Only this_object() can be destructed from move_or_destruct.\n");
   }
 #endif
+  if (!cause) {
+    cause = "efun";
+  }
 
   /*
-   * Notify object that it is scheduled for destruction
+   * A destruct is a prepare phase, which runs LPC and can still back out,
+   * then a commit phase, which runs none:
    *
-   * Proceed with destruction even if there is an error
-   * in the destructing() function in the mudlib.
+   *   Live --> Destructing (O_BEING_DESTRUCTED) --> Destructed (O_DESTRUCTED)
+   *              |   on_destruct(), object:destruct hooks, ob's own hooks
+   *              |   detached, contents moved out, ed buffer saved, vital
+   *              |   object reloaded
+   *              +-- error(): back to Live (not torn down; but whatever
+   *                  LPC already ran stays done -- on_destruct() has been
+   *                  called, ob's hooks are gone and earlier contents may
+   *                  have moved out, so a retried destruct notifies again)
+   *
+   * Every step that runs LPC is in the prepare phase, before anything is
+   * torn down: LPC run after the teardown could call into ob and give it a
+   * socket, pinfo or hook that nothing would undo (#1478 fixed one such
+   * path; moving the contents out was another). A destruct() of ob during
+   * its own prepare phase returns at once and leaves this call to finish.
    */
-  if (ob->flags & O_NOTIFY_DESTRUCT) {
-    error_context_t econ;
-    save_context(&econ);
-    try {
-      safe_apply(APPLY_ON_DESTRUCT, ob, 0, ORIGIN_DRIVER);
-    } catch (...) {  // catch everything
-      restore_context(&econ);
-      /* condition was restored to where it was when we came in */
-    }
-    pop_context(&econ);
-  }
-
-#if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
-  /*
-   * check if object has an efun socket referencing it for a callback. if
-   * so, close the efun socket.
-   */
-  if (ob->flags & O_EFUN_SOCKET) {
-    close_referencing_sockets(ob);
-  }
-#endif
-#ifdef PACKAGE_EXTERNAL
-  external_owner_destructed(ob);
-#endif
-#ifdef PACKAGE_PARSER
-  if (ob->pinfo) {
-    parse_free(ob->pinfo);
-    ob->pinfo = nullptr;
-  }
-#endif
-
-  if (ob->flags & O_DESTRUCTED) {
+  if (ob->flags & (O_DESTRUCTED | O_BEING_DESTRUCTED)) {
     return;
   }
-  remove_object_from_stack(ob);
+
 /*
  * If this is the first object being shadowed by another object, then
  * destruct the whole list of shadows.
@@ -1393,32 +1449,67 @@ void destruct_object(object_t* ob) {
      * remove shadows top...down being careful to unlink shadow being
      * destructed from chain
      */
-    for (; ob2;) {
+    for (; ob2 && ob2 != ob;) {
       otmp = ob2;
       ob2 = ob2->shadowing;
       if (ob2) {
         ob2->shadowed = nullptr;
       }
       otmp->shadowing = nullptr;
-      destruct_object(otmp);
+      destruct_object(otmp, "shadowed");
     }
+    /* Then ob itself, now unshadowed, with the caller's cause: its
+     * on_destruct() and object:destruct hooks see why it was really
+     * destructed. Not left to the loop, whose links a shadow's LPC can
+     * rewrite -- a shadow destructing the next shadow down used to end the
+     * walk early, so destruct() returned and ob was never destructed. (A
+     * no-op if that LPC already destructed ob.) */
+    destruct_object(ob, cause);
     return;
   }
-  /*
-   * The chain of shadows is a double linked list. Take care to update it
-   * correctly.
-   */
-  if (ob->shadowing) {
-    ob->shadowing->shadowed = ob->shadowed;
-  }
-  if (ob->shadowed) {
-    ob->shadowed->shadowing = ob->shadowing;
-  }
-  ob->shadowing = nullptr;
-  ob->shadowed = nullptr;
 #endif
 
-  debug(d_flag, "Deobject_t /%s (ref %d)\n", ob->obname, ob->ref);
+  ob->flags |= O_BEING_DESTRUCTED;
+  /* error() in the prepare phase backs out; dismissed at the commit point. */
+  auto back_out = scope_guard::make_scope_exit([ob]() { ob->flags &= ~O_BEING_DESTRUCTED; });
+#ifndef NO_ENVIRONMENT
+  object_t* super;
+#endif
+  bool vital_replaced = false;
+
+  /*
+   * Notify object that it is scheduled for destruction
+   *
+   * Proceed with destruction even if there is an error
+   * in the destructing() function in the mudlib.
+   */
+  if (ob->flags & O_NOTIFY_DESTRUCT) {
+    error_context_t econ;
+    save_context(&econ);
+    try {
+      safe_apply(APPLY_ON_DESTRUCT, ob, 0, ORIGIN_DRIVER);
+    } catch (...) {  // catch everything
+      restore_context(&econ);
+      /* condition was restored to where it was when we came in */
+    }
+    pop_context(&econ);
+  }
+
+  /* object:destruct fires here, beside on_destruct and BEFORE the
+   * teardown below: its handler runs arbitrary LPC and can call into
+   * `ob`, which can open a socket (owner_ob = ob, O_EFUN_SOCKET) or set up
+   * pinfo again. Fired after the teardown, those were never undone and
+   * the socket's owner dangled once `ob` was freed. */
+  if (g_hook_mask & HOOK_MASK_OBJECT_DESTRUCT) {
+    hook_dispatch_object_destruct(ob, cause);
+  }
+  /* ob's own hooks go now, as they always did: a hook ob attached must not
+   * fire for its contents' move() or "environment" destruct below. Only
+   * ob's hooks are touched, so this is safe to run before LPC; a hook that
+   * LPC re-attaches to ob is dropped again at the commit point. */
+  if (g_hook_mask) {
+    hooks_owner_destructed(ob);
+  }
 
 #ifndef NO_ENVIRONMENT
   /* try to move our contents somewhere */
@@ -1437,19 +1528,23 @@ void destruct_object(object_t* ob) {
     restrict_destruct = ob->contains;
     (void)apply(APPLY_MOVE, ob->contains, 1, ORIGIN_DRIVER);
     restrict_destruct = save_restrict_destruct;
-    /* OUCH! we could be dested by this. -Beek */
-    if (ob->flags & O_DESTRUCTED) {
-      return;
-    }
+    /* "OUCH! we could be dested by this. -Beek" -- no longer: a destruct()
+     * of ob from the move apply returns at once (O_BEING_DESTRUCTED). */
     if (otmp == ob->contains) {
-      destruct_object(otmp);
+      if (otmp->flags & O_BEING_DESTRUCTED) {
+        /* otmp is mid-destruct further up the stack -- this destruct of ob
+         * was started from its own on_destruct() or hooks -- so it can be
+         * neither moved nor destructed from here, and would stay first in
+         * ob's inventory forever (an endless loop no eval limit stops: it
+         * runs no LPC). Put it in the void; its own destruct finishes it. */
+        unlink_from_environment(otmp);
+      } else {
+        destruct_object(otmp, "environment");
+      }
     }
   }
 #endif
 
-#ifdef PACKAGE_MUDLIB_STATS
-  add_objects(&ob->stats, -1);
-#endif
 #ifdef OLD_ED
   if (ob->interactive && ob->interactive->ed_buffer) {
     save_ed_buffer(ob);
@@ -1460,44 +1555,12 @@ void destruct_object(object_t* ob) {
     ob->flags &= ~O_IN_EDIT;
   }
 #endif
-#ifndef NO_SNOOP
-  if (ob->flags & O_SNOOP) {
-    users_foreach([ob](interactive_t* user) {
-      if (user->snooped_by == ob) {
-        user->snooped_by = nullptr;
-      }
-    });
-    ob->flags &= ~O_SNOOP;
-  }
-#endif
-#ifndef NO_ENVIRONMENT
-  /*
-   * Remove us out of this current room (if any). Remove all sentences
-   * defined by this object from all objects here.
-   */
-  if (ob->super) {
-#ifndef NO_LIGHT
-    add_light(ob->super, -ob->total_light);
-#endif
-    remove_sent(ob->super, ob);
-    remove_sent(ob, ob->super);
-    for (pp = &ob->super->contains; *pp;) {
-      remove_sent(*pp, ob);
-      if (*pp != ob) {
-        remove_sent(ob, *pp);
-        pp = &(*pp)->next_inv;
-      } else {
-        *pp = (*pp)->next_inv;
-      }
-    }
-  }
-#endif
 
-  /* At this point, we can still back out, but this is the very last
-   * minute we can do so.  Make sure we have a new object to replace
-   * us if this is a vital object.
-   */
+  /* The last LPC of the prepare phase, and the last chance to back out:
+   * a vital object needs a new copy to replace it. If the reload fails, the
+   * error() leaves this object live and intact. */
   if (ob == master_ob || ob == simul_efun_ob) {
+    vital_replaced = true;
     object_t *new_ob, *tmp_ob;
     const char* tmp = ob->obname;
 
@@ -1539,7 +1602,74 @@ void destruct_object(object_t* ob) {
     tmp_ob = ob;
     free_object(&tmp_ob, "vital object reference");
     // still need ob below!
-  } else {
+  }
+
+  /* ---- commit: from here on no LPC runs, and nothing backs out. ---- */
+  back_out.dismiss();
+
+#if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
+  /*
+   * check if object has an efun socket referencing it for a callback. if
+   * so, close the efun socket.
+   */
+  if (ob->flags & O_EFUN_SOCKET) {
+    close_referencing_sockets(ob);
+  }
+#endif
+#ifdef PACKAGE_EXTERNAL
+  external_owner_destructed(ob);
+#endif
+#ifdef PACKAGE_PARSER
+  if (ob->pinfo) {
+    parse_free(ob->pinfo);
+    ob->pinfo = nullptr;
+  }
+#endif
+
+  if (g_hook_mask) {
+    hooks_owner_destructed(ob);  // any re-attached by the prepare phase's LPC
+  }
+  remove_object_from_stack(ob);
+#ifndef NO_SHADOWS
+  /*
+   * The chain of shadows is a double linked list. Take care to update it
+   * correctly.
+   */
+  if (ob->shadowing) {
+    ob->shadowing->shadowed = ob->shadowed;
+  }
+  if (ob->shadowed) {
+    ob->shadowed->shadowing = ob->shadowing;
+  }
+  ob->shadowing = nullptr;
+  ob->shadowed = nullptr;
+#endif
+
+  debug(d_flag, "Deobject_t /%s (ref %d)\n", ob->obname, ob->ref);
+
+
+#ifdef PACKAGE_MUDLIB_STATS
+  add_objects(&ob->stats, -1);
+#endif
+#ifndef NO_SNOOP
+  if (ob->flags & O_SNOOP) {
+    users_foreach([ob](interactive_t* user) {
+      if (user->snooped_by == ob) {
+        user->snooped_by = nullptr;
+      }
+    });
+    ob->flags &= ~O_SNOOP;
+  }
+#endif
+#ifndef NO_ENVIRONMENT
+  /*
+   * Remove us out of this current room (if any). Remove all sentences
+   * defined by this object from all objects here.
+   */
+  unlink_from_environment(ob);
+#endif
+
+  if (!vital_replaced) {
     ObjectTable::instance().remove(ob->obname);
   }
 
@@ -1548,6 +1678,7 @@ void destruct_object(object_t* ob) {
    * because an error in the above code would halt execution.
    */
   // removed = 0;
+  reclaim_object_unlinked(ob);  // an incremental reclaim pass may rest on ob
   if (ob->prev_all) {
     ob->prev_all->next_all = ob->next_all;
     if (ob->next_all) {
@@ -1592,7 +1723,10 @@ void destruct_object(object_t* ob) {
    * only noticed when the awaited promise settles, which for a promise that
    * never settles is never. */
   abandon_coroutines_of_object(ob);
-  ob->flags |= O_DESTRUCTED;
+  // Live -> Destructing -> Destructed: commit only from Destructing.
+  DEBUG_CHECK((ob->flags & (O_BEING_DESTRUCTED | O_DESTRUCTED)) != O_BEING_DESTRUCTED,
+              "destruct_object(): commit of an object not in its prepare phase.\n");
+  ob->flags = (ob->flags & ~O_BEING_DESTRUCTED) | O_DESTRUCTED;
   /* moved this here from destruct2() -- see comments in destruct2() */
   if (ob->interactive) {
     remove_interactive(ob, 1);
@@ -2273,7 +2407,7 @@ static int num_mudlib_error = 0;
  */
 
 [[noreturn]] void throw_error() {
-  if ((((current_error_context->save_csp + 1)->framekind & FRAME_MASK) == FRAME_CATCH) ||
+  if ((frame_kind((current_error_context->save_csp + 1)->framekind) == FRAME_CATCH) ||
       current_error_context == g_coroutine_econ) {
     /* inside a catch(), or inside an async function body (where the thrown
      * value becomes the rejection reason / acatch() result) */
@@ -2424,11 +2558,21 @@ void _error_handler(char* err) {
     fatal("error() without a context: %s", err + 1);
   }
 
-  if ((((current_error_context->save_csp + 1)->framekind & FRAME_MASK) == FRAME_CATCH) ||
-      current_error_context == g_coroutine_econ) {
-    /* user catches this error -- or it unwinds to a running async function
-     * body's boundary, where it becomes a promise rejection (or resumes an
-     * acatch() region); either way the value travels via catch_value. */
+  // The error is "caught" when it unwinds to a catch() frame -- or to a running
+  // async function body's boundary, where it becomes a promise rejection (or
+  // resumes an acatch() region); either way the value travels via catch_value.
+  const bool caught_by_lpc =
+      (frame_kind((current_error_context->save_csp + 1)->framekind) == FRAME_CATCH) ||
+      current_error_context == g_coroutine_econ;
+
+  // Source-level debugger: optionally stop here, where the control stack is
+  // still fully intact (same reason mudlib_error_handler can collect a trace).
+  if (g_lpc_debug_flags && !num_error) {
+    lpc_debugger_on_error(err, caught_by_lpc);
+  }
+
+  if (caught_by_lpc) {
+    /* user catches this error -- see caught_by_lpc above */
     /* This is added so that catches generate messages in the log file. */
     if (!CONFIG_INT(__RC_MUDLIB_ERROR_HANDLER__)) {
       debug_message_with_location(err);
@@ -2446,7 +2590,6 @@ void _error_handler(char* err) {
       } else {
         if (max_eval_error) {
           set_eval(max_eval_cost);
-          outoftime = 0;
         }
 
         if (!too_deep_error) {
@@ -2492,7 +2635,9 @@ void _error_handler(char* err) {
   if (!num_mudlib_error) {
     num_mudlib_error++;
     num_error--;
-    outoftime = 0;
+    if (outoftime) {
+      set_eval(max_eval_cost);
+    }
     mudlib_error_handler(err, 0);
     if (max_eval_error) {
       outoftime = 1;
@@ -2515,12 +2660,22 @@ void _error_handler(char* err) {
 exit:
   num_error--;
 
+  /* An eval-cost error keeps outoftime set while it unwinds, on every route
+   * here -- with or without a mudlib error handler -- so the next opcode of
+   * whatever owned the exhausted budget stops too (a nested hook handler's
+   * enclosing handler; see hook_call()). interpret.cc's set_eval() before
+   * error() cleared it, and only the mudlib-handler route above restored
+   * it. The owner of the budget clears it (eval_budget_reset()). */
+  if (max_eval_error) {
+    outoftime = 1;
+  }
   if (num_error || num_mudlib_error) {
     /* This can happen via errors in the object_name() apply. */
     debug_message("Error '%s' occurred while trying to print error trace -- trace suppressed.\n",
                   err);
   } else {
-    too_deep_error = max_eval_error = 0;
+    eval_note_caught_error();
+    max_eval_error = 0;
   }
   if (current_error_context) {
     throw("error handler error");

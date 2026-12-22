@@ -35,6 +35,22 @@
  * duplicated here. */
 #include "include/promise.h"
 
+/* What created a promise. promise_alloc() requires one, so a new promise
+ * source cannot forget to say; promise_info() reports it as the matching
+ * PROMISE_KIND_* string from include/promise.h. */
+enum class PromiseKind : uint8_t {
+  kCreate,
+  kThen,
+  kAsync,
+  kCombinator,
+  kCallOut,
+  kYield,
+  kIo,
+  kExternal,
+  /* a promise only the driver ever sees; never listed by promise_info() */
+  kInternal,
+};
+
 /* promise_all() / promise_any() / promise_race() / promise_all_settled() */
 enum : uint8_t {
   PROMISE_COMB_ALL = 0,
@@ -68,6 +84,11 @@ struct promise_reaction_t {
   struct lpc_coroutine_t* coro;     /* owned; a parked await to resume; may be null */
   struct promise_combinator_t* comb; /* ref held; may be null */
   int comb_index;                   /* which input of `comb` this reaction is */
+  /* `next` is ADOPTING this promise (promise_resolve_with() resolved it with
+   * this one): the delivery completes that adoption. Otherwise `next` is a
+   * promise_then() chain, which the mudlib may also have resolved -- the
+   * delivery is then an outside claim like any driver result. */
+  bool adopts = false;
 };
 
 struct promise_t {
@@ -139,12 +160,29 @@ struct promise_t {
    * efun's own settle so it does not re-enter. */
   void (*on_cancel)(void* data);
   void* cancel_data;
+  /* promise_info(): what created this promise, and the pending registry it
+   * sits on while it is PENDING. `creator` is the object that was running
+   * when the promise was allocated (ref held) and doubles as the "linked"
+   * flag: non-null exactly while the promise is on the registry. The
+   * registry itself holds NO reference to the promise, so it never keeps one
+   * alive -- promise_settle() and dealloc_promise() unlink it.
+   *
+   * The links are stored ENCODED, as integers rather than pointers, so
+   * LeakSanitizer does not take the registry for a reference: with raw
+   * pointers every pending promise would be reachable from a global, and a
+   * leaked one could never be reported. Read them only through the
+   * registry's helpers in promise.cc. */
+  PromiseKind kind;
+  struct object_t* creator;
+  time_t created;
+  uintptr_t info_prev;
+  uintptr_t info_next;
 };
 
 void promise_set_cancel_handler(promise_t* p, void (*fn)(void*), void* data);
 void promise_clear_cancel_handler(promise_t* p);
 
-promise_t* promise_alloc();
+promise_t* promise_alloc(PromiseKind kind);
 void free_promise(promise_t* p);
 /* internal: ref has reached zero (called via free_compound / int_free_svalue) */
 void dealloc_promise(promise_t* p);
@@ -157,14 +195,33 @@ int promise_settle(promise_t* p, svalue_t* value, int rejected, bool from_cancel
 /* Fulfill with a plain value, or adopt the eventual state of a promise value
  * (flattening). Self-resolution rejects the promise. */
 void promise_resolve_with(promise_t* p, svalue_t* value);
+
+/* Who may decide a promise's fate:
+ *
+ *   PENDING --claim--> committed: settled, or (resolved with a still-pending
+ *                      promise) adopting it, `resolving`
+ *
+ * promise_settle() and promise_resolve_with() are the internal steps; an
+ * adoption completes through promise_settle() while `resolving`. Everything
+ * ELSE that wants to decide p -- the efuns, and every driver source that
+ * delivers a result (call_out(delay), async I/O, external processes) -- is
+ * an outside claim, and an outside claim on a committed promise is refused:
+ * the first resolution wins, adoption included. The driver sources used to
+ * check `state` only, so a mudlib promise_resolve(p, q) was overridden when
+ * the driver's result arrived while q was still pending. */
+inline bool promise_fate_committed(const promise_t* p) {
+  return p->state != PROMISE_PENDING || p->resolving;
+}
+/* Returns 1 if this claim decided p, 0 if p's fate was already committed. */
+int promise_claim_settle(promise_t* p, svalue_t* value, int rejected, bool from_cancel = false);
+int promise_claim_resolve(promise_t* p, svalue_t* value);
 /* Attach a reaction. All passed refs (funptrs, next, command_giver) are
  * TRANSFERRED to the promise machinery. Delivers on a later gametick if the
  * promise is already settled. */
 size_t pending_promise_deliveries();
 void promise_add_reaction(promise_t* p, funptr_t* on_fulfilled, funptr_t* on_rejected,
-                          promise_t* next, object_t* giver);
+                          promise_t* next, object_t* giver, bool adopts = false);
 
-void push_refed_promise(promise_t* p);
 
 /* Build a combinator over `inputs` and return its result promise with one
  * reference for the caller. An element that is not a promise counts as
@@ -229,6 +286,12 @@ struct lpc_coroutine_acatch_t {
 #endif
 };
 
+/* Relocated frame-relative T_LVALUE slot saved across await suspension. */
+struct lpc_coroutine_lvalue_t {
+  int slot;
+  unsigned short subtype;
+};
+
 struct lpc_coroutine_t {
   uint64_t id;               /* stable identity for async_info() */
   /* the promise being awaited: NOT ref-held (it owns this coroutine, via
@@ -238,6 +301,11 @@ struct lpc_coroutine_t {
   struct object_t* ob;       /* ref held */
   struct object_t* prev_ob;  /* ref held; may be null */
   struct object_t* command_giver; /* ref held; may be null */
+  /* Named target for function AFTER filters (pre-shadow); null when it is
+   * `ob`. Ref held: unlike a running frame's hook_target, a parked body
+   * outlives the call that named it, and the named object can be destructed
+   * and freed (a shadowed call, then remove_shadow()) before it resumes. */
+  struct object_t* hook_target;
   struct program_t* prog;    /* reference_prog() held; the DEFINING program
                               * (setup_new_frame() points current_prog at the
                               * base for an inherited function), which is what
@@ -263,7 +331,7 @@ struct lpc_coroutine_t {
    * foreach loop variable, typically. The resume rebuilds the slice at a
    * different fp, so those are stored as offsets (and as T_NUMBER, so no
    * stale pointer exists at any point) and re-derived on arrival. */
-  std::vector<int> frame_lvalues;
+  std::vector<lpc_coroutine_lvalue_t> frame_lvalues;
 #ifdef DEBUG
   /* open foreach loops whose temporaries travel inside `frame`. Handed back
    * to the global counter on resume; see g_coroutine_temp_base. */
@@ -316,6 +384,14 @@ void abandon_coroutines_of_object(struct object_t* ob);
 
 /* One mapping per live suspended coroutine, oldest first (async_info()). */
 struct array_t* build_async_info();
+/* For the source debugger (src/debugger/inspect.cc): the PARKED coroutines --
+ * the ones async_info() lists (not running, not abandoned) -- in id order,
+ * and one of them by id (nullptr if it is not parked). */
+void visit_parked_coroutines(void (*visit)(lpc_coroutine_t* coro, void* ctx), void* ctx);
+lpc_coroutine_t* find_parked_coroutine(uint64_t id);
+/* One mapping per pending promise whose creator is still alive, oldest first
+ * (promise_info()). Carries no promise handle. */
+struct array_t* build_promise_info();
 /* Scheduler counters (async_info(1)): queue depth and drain deferrals. The
  * deferral count is the only portable way to observe that the drain yielded
  * -- wall-clock gaps cannot see it on a target whose host drives a virtual

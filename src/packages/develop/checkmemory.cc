@@ -10,6 +10,7 @@
 
 #include "packages/core/file.h"
 #include "packages/core/call_out.h"
+#include "vm/internal/hooks.h"
 #include "packages/core/outbuf.h"
 #include "packages/core/heartbeat.h"
 #include "packages/core/dns.h"
@@ -22,7 +23,7 @@
 #ifdef PACKAGE_UIDS
 #include "packages/uids/uids.h"
 #endif
-#ifdef PACKAGE_SOCKETS
+#if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
 #include "packages/sockets/socket_efuns.h"
 #endif
 #ifdef PACKAGE_DB
@@ -47,11 +48,12 @@
 #include <functional>
 #include <unordered_map>
 #include <vector>
+#include "debugger/debug_hook.h"  // lpc_debugger_local_names
 
 #if (defined(DEBUGMALLOC) && defined(DEBUGMALLOC_EXTENSIONS))
 
 void mark_svalue(struct svalue_t*);
-void check_string_stats(struct outbuffer_t*);
+void check_string_stats(outbuffer_t*);
 
 outbuffer_t out;
 
@@ -125,11 +127,12 @@ char* dump_debugmalloc(const char* tfn, int mask) {
   md_node_t* entry;
   FILE* fp;
 
-  outbuf_zero(&out);
-  fn = check_valid_path(tfn, current_object, "debugmalloc", 1);
-  if (!fn) {
+  out.clear();
+  vm::Value fnv = check_valid_path(tfn, current_object, "debugmalloc", 1);
+  if (!fnv.is(T_STRING)) {
     error("Invalid path '%s' for writing.\n", tfn);
   }
+  fn = fnv->u.string;
   fp = fopen(fn, "w");
   if (!fp) {
     error("Unable to open %s for writing.\n", fn);
@@ -162,8 +165,7 @@ char* dump_debugmalloc(const char* tfn, int mask) {
   if (chunks) {
     outbuf_addv(&out, "ave. bytes per chunk = %7.2f\n", (double)total / chunks);
   }
-  outbuf_fix(&out);
-  return out.buffer;
+  return out.release();
 }
 #endif
 
@@ -487,8 +489,9 @@ void check_string_stats(outbuffer_t* out) {
   }
 }
 
-/* currently: 1 - debug, 2 - suppress leak checks */
-void check_all_blocks(int flag) {
+/* currently: 1 - debug, 2 - suppress leak checks. Returns check_memory()'s
+ * result: the report, or 0 when leak checks are suppressed. */
+vm::Value check_all_blocks(int flag) {
   int i, j, hsh;
   md_node_t* entry;
   object_t* ob;
@@ -504,7 +507,7 @@ void check_all_blocks(int flag) {
   malloc_block_t* msbl;
   extern svalue_t apply_ret_value;
 
-  outbuf_zero(&out);
+  out.clear();
   if (!(flag & 2)) {
     outbuf_add(&out, "Performing memory tests ...\n");
   }
@@ -543,7 +546,7 @@ void check_all_blocks(int flag) {
           msbl = NODET_TO_PTR(entry, malloc_block_t*);
           /* don't give an error for the return value we are
              constructing :) */
-          if (msbl == MSTR_BLOCK(out.buffer)) {
+          if (msbl == MSTR_BLOCK(out.data())) {
             break;
           }
 
@@ -725,24 +728,26 @@ void check_all_blocks(int flag) {
 #ifdef PACKAGE_MUDLIB_STATS
     mark_mudlib_stats();
 #endif
-#ifdef PACKAGE_SOCKETS
+#if defined(PACKAGE_SOCKETS) || defined(PACKAGE_EXTERNAL)
     mark_sockets();
 #endif
 #ifdef PACKAGE_PARSER
     parser_mark_verbs();
 #endif
-    mark_file_sv();
     mark_all_defines();
     mark_free_sentences();
     mark_iptable();
     mark_stack();
+    vm::mark_live_values();
     mark_command_giver_stack();
     mark_call_outs();
+    mark_hooks();
     mark_dns_requests();
     mark_promise_queue();
 #ifdef PACKAGE_HTTP
     mark_http_requests();
 #endif
+    lpc_debugger_mark_values([](svalue_t* sv) { mark_svalue(sv); });
 #ifdef PACKAGE_FFI
     mark_ffi();
 #endif
@@ -766,6 +771,8 @@ void check_all_blocks(int flag) {
 #endif
     free_svalue(&apply_ret_value, "checkmemory");
     apply_ret_value = const0u;
+    /* nothing is mid-store here, so the parked temporary is just garbage */
+    release_parked_lvalue_owner();
 
     if (master_ob) {
       master_ob->extra_ref++;
@@ -888,10 +895,24 @@ void check_all_blocks(int flag) {
               prog->inherit[i].prog->extra_ref++;
             }
 
-            for (i = 0; i < prog->num_functions_defined; i++)
+            for (i = 0; i < prog->num_functions_defined; i++) {
               if (prog->function_table[i].funcname) {
                 EXTRA_REF(BLOCK(prog->function_table[i].funcname))++;
               }
+            }
+            if (lpc_local_names_t** table = lpc_debugger_local_names(prog)) {
+              DO_MARK(table, TAG_LOCAL_NAMES);
+              for (i = 0; i < prog->num_functions_defined; i++) {
+                if (lpc_local_names_t* names = table[i]) {
+                  DO_MARK(names, TAG_LOCAL_NAMES);
+                  for (int k = 0; k < names->count; k++) {
+                    if (names->names[k]) {
+                      EXTRA_REF(BLOCK(names->names[k]))++;
+                    }
+                  }
+                }
+              }
+            }
 
             for (i = 0; i < prog->num_strings; i++) {
               EXTRA_REF(BLOCK(prog->strings[i]))++;
@@ -1001,6 +1022,10 @@ void check_all_blocks(int flag) {
             outbuf_addv(&out, "WARNING: Found orphan line number block: %s %04x\n", entry->desc,
                         entry->tag);
             break;
+          case TAG_LOCAL_NAMES:
+            outbuf_addv(&out, "WARNING: Found orphan debugger local-names block: %s %04x\n",
+                        entry->desc, entry->tag);
+            break;
           case TAG_OBJ_NAME:
             outbuf_addv(&out, "WARNING: Found orphan object name: %s %04x\n", entry->desc,
                         entry->tag);
@@ -1037,7 +1062,7 @@ void check_all_blocks(int flag) {
             msbl = NODET_TO_PTR(entry, malloc_block_t*);
             /* don't give an error for the return value we are
                constructing :) */
-            if (msbl == MSTR_BLOCK(out.buffer)) {
+            if (msbl == MSTR_BLOCK(out.data())) {
               break;
             }
 
@@ -1134,11 +1159,10 @@ void check_all_blocks(int flag) {
                     orphans);
       }
     }
-    outbuf_push(&out);
-  } else {
-    FREE_MSTR(out.buffer);
-    push_number(0);
+    return outbuf_value(&out);
   }
+  out.clear(); /* nothing is added with flag 2 and no flag 1 */
+  return 0;
 }
 
 /*

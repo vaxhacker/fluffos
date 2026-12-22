@@ -11,6 +11,8 @@ on:
 
 jobs:
   build:
+    # Needs COVERITY_SCAN_TOKEN, which forks do not have.
+    if: github.repository == 'fluffos/fluffos'
     runs-on: ubuntu-24.04
 
     steps:
@@ -18,7 +20,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt update
-          sudo apt install -y build-essential autoconf automake bison expect libmysqlclient-dev libpcre3-dev libpq-dev libsqlite3-dev libssl-dev libtool libz-dev telnet libgtest-dev libjemalloc-dev pkg-config libffi-dev
+          sudo apt install -y build-essential autoconf automake bison expect libmysqlclient-dev libpcre2-dev libpq-dev libsqlite3-dev libssl-dev libtool libz-dev telnet libgtest-dev libjemalloc-dev pkg-config libffi-dev
       - name: configure
         run: |
           mkdir build

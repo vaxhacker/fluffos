@@ -55,6 +55,7 @@
 
 #include "packages/core/sprintf.h"
 
+#include <new>  // for placement new (sprintf_state_t)
 #include <unicode/brkiter.h>
 
 #if defined(F_SPRINTF) || defined(F_PRINTF)
@@ -133,9 +134,8 @@ using format_info = unsigned int;
 
 #define ADD_CHAR(x)                                                                            \
   {                                                                                            \
-    const auto max_string_length = CONFIG_INT(__MAX_STRING_LENGTH__);                          \
-    if (sprintf_state->obuff.real_size == max_string_length) SPRINTF_ERROR(ERR_BUFF_OVERFLOW); \
-    outbuf_addchar(&(sprintf_state->obuff), x);                                                \
+    if (sprintf_state->obuff.full()) SPRINTF_ERROR(ERR_BUFF_OVERFLOW);                        \
+    sprintf_state->obuff.append(static_cast<char>(x));                                         \
   }
 
 #define GET_NEXT_ARG                                                       \
@@ -186,6 +186,22 @@ using sprintf_state_t = struct _sprintf_state {
 static sprintf_state_t* sprintf_state = nullptr;
 
 static void add_space(outbuffer_t* /*outbuf*/, int indent);
+
+/* A `*` width/precision is a 64-bit LPC int, but fs/pres are ints:
+ * narrowing it directly turns a width of 0x100000003 into 3. Saturate
+ * instead, so a value past the int range behaves like the largest
+ * (smallest) int width/precision does -- for a width, a result too long
+ * for the maximum string length -- and every int-range value is unchanged. */
+static int clamp_star_arg(LPC_INT v) {
+  if (v > std::numeric_limits<int>::max()) {
+    return std::numeric_limits<int>::max();
+  }
+  if (v < std::numeric_limits<int>::min()) {
+    return std::numeric_limits<int>::min();
+  }
+  return static_cast<int>(v);
+}
+
 static void add_justified(const char* str, int swidth, int slen, pad_info_t* pad, int fs,
                           format_info finfo, short int trailing);
 static int add_column(cst** column, int trailing);
@@ -199,9 +215,6 @@ static void pop_sprintf_state() {
   state = sprintf_state;
   sprintf_state = sprintf_state->next;
 
-  if (state->obuff.buffer) {
-    FREE_MSTR(state->obuff.buffer);
-  }
   while (state->csts) {
     cst* next = state->csts->next;
     if (!(state->csts->info & INFO_COLS) && state->csts->d.tab) {
@@ -222,15 +235,15 @@ static void pop_sprintf_state() {
     free_svalue(&(state->clean), "pop_sprintf_state");
   }
 
+  state->~sprintf_state_t();  // frees the output still held (an error unwind)
   FREE(state);
 }
 
 static void push_sprintf_state() {
   sprintf_state_t* state;
 
-  state = reinterpret_cast<sprintf_state_t*>(
-      DMALLOC(sizeof(sprintf_state_t), TAG_TEMPORARY, "push_sprintf_state"));
-  outbuf_zero(&(state->obuff));
+  state = new (DMALLOC(sizeof(sprintf_state_t), TAG_TEMPORARY, "push_sprintf_state"))
+      sprintf_state_t();
   state->csts = nullptr;
   state->cur_arg = -1;
   state->clean.type = T_NUMBER;
@@ -304,10 +317,10 @@ static void sprintf_error(int which, const char* premade) {
 static void add_space(outbuffer_t* outbuf, int indent) {
   int l;
 
-  if ((l = outbuf_extend(outbuf, indent))) {
-    memset(outbuf->buffer + outbuf->real_size, ' ', l);
-    *(outbuf->buffer + outbuf->real_size + l) = 0;
-    outbuf->real_size += l;
+  char* p = outbuf->reserve_tail(indent, &l);
+  if (l) {
+    memset(p, ' ', l);
+    outbuf->commit(l);
   }
 }
 
@@ -511,8 +524,6 @@ void svalue_to_string(svalue_t* obj, outbuffer_t* outbuf, int indent, int traili
       }
       break;
     case T_OBJECT: {
-      svalue_t* temp;
-
       if (obj->u.ob->flags & O_DESTRUCTED) {
         outbuf_addv(outbuf, "%d", 0);
         break;
@@ -522,9 +533,9 @@ void svalue_to_string(svalue_t* obj, outbuffer_t* outbuf, int indent, int traili
       outbuf_add(outbuf, obj->u.ob->obname);
 
       if (!max_eval_error && !too_deep_error) {
-        push_object(obj->u.ob);
-        temp = safe_apply_master_ob(APPLY_OBJECT_NAME, 1);
-        if (temp && temp != (svalue_t*)-1 && (temp->type == T_STRING)) {
+        vm::CallResult temp =
+            vm::Call(vm::Value::object(obj->u.ob)).safe_apply_master(APPLY_OBJECT_NAME);
+        if (temp.is(T_STRING)) {
           outbuf_add(outbuf, " (\"");
           outbuf_add(outbuf, temp->u.string);
           outbuf_add(outbuf, "\")");
@@ -547,17 +558,13 @@ static void add_pad(pad_info_t* pad, int width, bool start_from_right) {
 
   // Use whitespace by default.
   if (!pad || !pad->len) {
-    char* p;
-
-    if (outbuf_extend(&(sprintf_state->obuff), output_len) < output_len) {
+    int got;
+    char* p = sprintf_state->obuff.reserve_tail(output_len, &got);
+    if (got < output_len) {
       SPRINTF_ERROR(ERR_BUFF_OVERFLOW);
     }
-
-    p = sprintf_state->obuff.buffer + sprintf_state->obuff.real_size;
-    sprintf_state->obuff.real_size += output_len;
-    p[output_len] = 0;
-
     memset(p, ' ', output_len);
+    sprintf_state->obuff.commit(output_len);
     return;
   }
 
@@ -612,24 +619,23 @@ static void add_pad(pad_info_t* pad, int width, bool start_from_right) {
   }
   output_len = pad_result.length();
 
-  if (outbuf_extend(&(sprintf_state->obuff), output_len) < output_len) {
+  int got;
+  char* p = sprintf_state->obuff.reserve_tail(output_len, &got);
+  if (got < output_len) {
     SPRINTF_ERROR(ERR_BUFF_OVERFLOW);
   }
-
-  auto* p = sprintf_state->obuff.buffer + sprintf_state->obuff.real_size;
-  sprintf_state->obuff.real_size += output_len;
-  p[output_len] = 0;
-
   memcpy(p, pad_result.c_str(), output_len);
+  sprintf_state->obuff.commit(output_len);
 }
 
 static void add_nstr(const char* str, int len) {
-  if (outbuf_extend(&(sprintf_state->obuff), len) < len) {
+  int got;
+  char* p = sprintf_state->obuff.reserve_tail(len, &got);
+  if (got < len) {
     SPRINTF_ERROR(ERR_BUFF_OVERFLOW);
   }
-  memcpy(sprintf_state->obuff.buffer + sprintf_state->obuff.real_size, str, len);
-  sprintf_state->obuff.real_size += len;
-  sprintf_state->obuff.buffer[sprintf_state->obuff.real_size] = 0;
+  memcpy(p, str, len);
+  sprintf_state->obuff.commit(len);
 }
 
 /*
@@ -744,7 +750,8 @@ static int add_table(cst** table) {
     int done;
     int const end = tab_d[i + 1].start - tab_di - 1;
     // Look for next '\n'
-    for (done = 0; done != end && tab_di[done] != '\n'; done++);
+    for (done = 0; done != end && tab_di[done] != '\n'; done++) {
+    }
     // Check if this is over width
     {
       size_t slen = done;
@@ -789,13 +796,14 @@ static int add_table(cst** table) {
 } /* end of add_table() */
 
 static int get_curpos() {
-  char *p1, *p2;
-  if (!sprintf_state->obuff.buffer) {
+  const char *p1, *p2;
+  const char* const start = sprintf_state->obuff.data();
+  if (!start) {
     return 0;
   }
-  p1 = sprintf_state->obuff.buffer + sprintf_state->obuff.real_size - 1;
+  p1 = start + sprintf_state->obuff.size() - 1;
   p2 = p1;
-  while (p2 > sprintf_state->obuff.buffer && *p2 != '\n') {
+  while (p2 > start && *p2 != '\n') {
     p2--;
   }
 
@@ -840,9 +848,11 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
   int last;
 
   push_sprintf_state();
-  STACK_INC;
-  sp->type = T_ERROR_HANDLER;
-  sp->u.error_handler = pop_sprintf_state;
+  /* Runs on return and on an error() unwind (a C++ throw). The state stack
+   * is LIFO: a nested (s)printf (e.g. from the master's error handler, or
+   * from its object_name() apply in svalue_to_string()) pushes and pops its
+   * own state before this one is popped. */
+  DEFER { pop_sprintf_state(); };
 
   last = 0;
   for (fpos = 0; true; fpos++) {
@@ -928,7 +938,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
               if (carg->type != T_NUMBER) {
                 SPRINTF_ERROR(ERR_INVALID_STAR);
               }
-              pres = carg->u.number;
+              pres = clamp_star_arg(carg->u.number);
               GET_NEXT_ARG;
               continue;
             }
@@ -951,7 +961,7 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
                 if (carg->type != T_NUMBER) {
                   SPRINTF_ERROR(ERR_INVALID_STAR);
                 }
-                fs = carg->u.number;
+                fs = clamp_star_arg(carg->u.number);
                 if (fs < 0) {
                   fs = 0;
                 }
@@ -1099,13 +1109,12 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
         if ((finfo & INFO_T) == INFO_T_LPC) {
           outbuffer_t outbuf;
 
-          outbuf_zero(&outbuf);
           svalue_to_string(carg, &outbuf, 0, 0, 0);
-          outbuf_fix(&outbuf);
+          char* const text = outbuf.release();
 
           sprintf_state->clean.type = T_STRING;
           sprintf_state->clean.subtype = STRING_MALLOC;
-          sprintf_state->clean.u.string = outbuf.buffer;
+          sprintf_state->clean.u.string = text ? text : string_copy("", "sprintf %O");
           carg = &(sprintf_state->clean);
           finfo ^= INFO_T_LPC;
           finfo |= INFO_T_STRING;
@@ -1293,9 +1302,14 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
           }
           /* write UTF8 codepoint */
           char temp[4 + 1] = {0};
-          UChar32 const c = carg->u.number;
+          /* range-check the LPC int before narrowing it to a UChar32, or
+           * 0x100000041 would print as 'A' */
+          if (carg->u.number <= 0 || carg->u.number > UCHAR_MAX_VALUE) {
+            SPRINTF_ERROR(ERR_INVALID_ARG_C);
+          }
+          UChar32 const c = static_cast<UChar32>(carg->u.number);
 
-          if (c == 0 || !u_isdefined(c)) {
+          if (!u_isdefined(c)) {
             SPRINTF_ERROR(ERR_INVALID_ARG_C);
           }
           size_t offset = 0;
@@ -1421,11 +1435,8 @@ char* string_print_formatted(const char* format_str, int argc, svalue_t* argv) {
     }
   } /* end of for (fpos=0; 1; fpos++) */
 
-  outbuf_fix(&sprintf_state->obuff);
-  retvalue = sprintf_state->obuff.buffer;
-  sprintf_state->obuff.buffer = nullptr;
-  pop_stack(); /* pop off our error handler, will call pop_sprintf_state */
-  return retvalue;
+  retvalue = sprintf_state->obuff.release();
+  return retvalue; /* the DEFER above calls pop_sprintf_state */
 } /* end of string_print_formatted() */
 
 #endif /* defined(F_SPRINTF) || defined(F_PRINTF) */

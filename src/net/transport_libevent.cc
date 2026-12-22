@@ -15,6 +15,7 @@
 
 #include "comm.h"
 #include "net/transport_native.h"
+#include "thirdparty/scope_guard/scope_guard.hpp"
 
 #include <event2/buffer.h>       // for evbuffer_freeze, etc
 #include <event2/bufferevent.h>  // for bufferevent_enable, etc
@@ -38,9 +39,11 @@
 #include "net/telnet.h"
 #include "net/tls.h"
 #include "net/transport.h"
+#include "vm/internal/hooks.h"
 #include "net/websocket.h"
 #include "user.h"
 #include "vm/vm.h"
+#include "vm/internal/base/vm_stack.h"
 
 #include "ghc/filesystem.hpp"
 namespace fs = ghc::filesystem;
@@ -80,7 +83,9 @@ class LibeventTransportBase : public Transport {
   void schedule_command() override {
     struct timeval zero_sec = {0, 0};
     evtimer_del(ip_->ev_command);
-    evtimer_add(ip_->ev_command, &zero_sec);
+    if (evtimer_add(ip_->ev_command, &zero_sec) != 0) {
+      debug_message("LibeventTransportBase::schedule_command: evtimer_add failed.\n");
+    }
   }
 
   void close() override {
@@ -224,7 +229,35 @@ void on_user_write(bufferevent* /*bev*/, void* arg) {
   // nothing to do.
 }
 
-void on_user_events(bufferevent* /*bev*/, short events, void* arg) {
+static void fire_net_tls_hook(interactive_t* user, bufferevent* bev, const char* outcome) {
+  if (!(g_hook_mask & HOOK_MASK_NET_TLS) || !user || !user->ssl) {
+    return;
+  }
+  object_t* user_ob =
+      (user->ob && !(user->ob->flags & O_DESTRUCTED)) ? user->ob : nullptr;
+  const char* version = "";
+  const char* cipher = "";
+  SSL* ssl = user->ssl;
+  if (bev) {
+    SSL* from_bev = bufferevent_openssl_get_ssl(bev);
+    if (from_bev) {
+      ssl = from_bev;
+    }
+  }
+  if (ssl && strcmp(outcome, "ok") == 0) {
+    const char* v = SSL_get_version(ssl);
+    const char* c = SSL_get_cipher(ssl);
+    if (v) {
+      version = v;
+    }
+    if (c) {
+      cipher = c;
+    }
+  }
+  hook_dispatch_net_tls(user_ob, user->local_port, version, cipher, outcome);
+}
+
+void on_user_events(bufferevent* bev, short events, void* arg) {
   auto* user = reinterpret_cast<interactive_t*>(arg);
 
   if (user == nullptr) {
@@ -232,10 +265,29 @@ void on_user_events(bufferevent* /*bev*/, short events, void* arg) {
     return;
   }
 
+  // The net:tls hook is LPC and may remove the user.
+  InteractiveScope const scope;
+
+  if (events & BEV_EVENT_CONNECTED) {
+    /* TLS accept handshake completed (BUFFEREVENT_SSL_ACCEPTING). Plain
+     * accepted sockets typically do not raise CONNECTED. */
+    if (user->ssl) {
+      fire_net_tls_hook(user, bev, "ok");
+      if (conn_closing(user)) {
+        return;
+      }
+    }
+  }
+
   if (events & (BEV_EVENT_ERROR | BEV_EVENT_EOF)) {
-    user->iflags |= NET_DEAD;
-    remove_interactive(user->ob, 0);
-  } else {
+    if ((events & BEV_EVENT_ERROR) && user->ssl) {
+      fire_net_tls_hook(user, bev, "error");
+      if (conn_closing(user)) {
+        return;
+      }
+    }
+    conn_close(user);
+  } else if (!(events & BEV_EVENT_CONNECTED)) {
     debug(event, "on_user_events: ignored unknown events: %d\n", events);
   }
 }
@@ -246,8 +298,13 @@ void new_user_event_listener(event_base* base, interactive_t* user) {
                                                          BUFFEREVENT_SSL_ACCEPTING, options)
                         : bufferevent_socket_new(base, user->fd, options);
 
+  if (!bev) {
+    fatal("new_user_event_listener: unable to create bufferevent");
+  }
   bufferevent_setcb(bev, on_user_read, on_user_write, on_user_events, user);
-  bufferevent_enable(bev, EV_READ | EV_WRITE);
+  if (bufferevent_enable(bev, EV_READ | EV_WRITE) != 0) {
+    debug_message("new_user_event_listener: bufferevent_enable failed.\n");
+  }
   bufferevent_set_timeouts(bev, nullptr, nullptr);
   user->ev_buffer = bev;
 }
@@ -260,11 +317,21 @@ void new_user_event_listener(event_base* base, interactive_t* user) {
  */
 void new_conn_handler(evconnlistener* listener, evutil_socket_t fd, struct sockaddr* addr,
                       int addrlen, void* arg) {
-  debug(connections, "New connection from %s.\n", sockaddr_to_string(addr, addrlen));
+  /* sockaddr_to_string() returns a shared static buffer; copy it, since the
+   * net:accept handlers below run LPC that can format another address. */
+  std::string const peer_str = sockaddr_to_string(addr, addrlen);
+  const char* peer = peer_str.c_str();
+  debug(connections, "New connection from %s.\n", peer);
 
   // TODO: we don't really need to pass in port, we can figure out by
   // evconnlistener_get_fd and compare it
   auto* port = reinterpret_cast<port_def_t*>(arg);
+
+  if ((g_hook_mask & HOOK_MASK_NET_ACCEPT) && !hook_dispatch_net_accept(peer)) {
+    debug(connections, "new_conn_handler: refused by net:accept hook: %s\n", peer);
+    evutil_closesocket(fd);
+    return;
+  }
 
   {
     int one = 1;
@@ -409,8 +476,7 @@ void get_user_data(interactive_t* ip) {
   if (num_bytes == -1) {
     debug(connections, "get_user_data: fd %d, read error: %s.\n", ip->fd,
           evutil_socket_error_to_string(evutil_socket_geterror(ip->fd)));
-    ip->iflags |= NET_DEAD;
-    remove_interactive(ip->ob, 0);
+    conn_close(ip);
     return;
   }
 
@@ -423,6 +489,8 @@ void get_user_data(interactive_t* ip) {
 
   /* process the data that we've just read */
 
+  // process_input() may destruct the user mid-buffer (PORT_TYPE_ASCII).
+  InteractiveScope const scope;
   switch (ip->connection_type) {
     case PORT_TYPE_WEBSOCKET:
       // Impossible, we don't handle it here
@@ -444,7 +512,7 @@ void get_user_data(interactive_t* ip) {
           // Reject non-positive (a negative prefix would drive a negative
           // text_space) and oversized message lengths.
           if (msg_len <= 0 || msg_len > MAX_TEXT - 5) {
-            remove_interactive(ip->ob, 0);
+            conn_close(ip);
           }
         } else {
           svalue_t value;
@@ -474,7 +542,9 @@ void get_user_data(interactive_t* ip) {
         ip->text_start = (nl + 1) - ip->text;
 
         *nl = 0;
-        if (*(nl - 1) == '\r') {
+        // A '\n' as the very first byte of the buffer leaves nl == ip->text,
+        // so the CR check must not step in front of the buffer.
+        if (nl > ip->text && *(nl - 1) == '\r') {
           *--nl = 0;
         }
 
@@ -486,6 +556,9 @@ void get_user_data(interactive_t* ip) {
           push_malloced_string(str);
           set_eval(max_eval_cost);
           safe_apply(APPLY_PROCESS_INPUT, ip->ob, 1, ORIGIN_DRIVER);
+          if (conn_closing(ip)) {
+            return;
+          }
         }
 
         if (ip->text_start == ip->text_end) {
@@ -533,16 +606,20 @@ bool init_user_conn() {
                     evutil_socket_error_to_string(evutil_socket_geterror(fd)));
       return false;
     }
+    bool fd_owned = true;
+    DEFER {
+      if (fd_owned) {
+        evutil_closesocket(fd);
+      }
+    };
     if (evutil_make_socket_nonblocking(fd) == -1) {
       debug(sockets, "socket_accept: set_socket_nonblocking error: %s.\n",
             evutil_socket_error_to_string(evutil_socket_geterror(fd)));
-      evutil_closesocket(fd);
       return false;
     }
     if (evutil_make_socket_closeonexec(fd) == -1) {
       debug(sockets, "socket_accept: make_socket_closeonexec error: %s.\n",
             evutil_socket_error_to_string(evutil_socket_geterror(fd)));
-      evutil_closesocket(fd);
       return false;
     }
     {
@@ -554,12 +631,10 @@ bool init_user_conn() {
                      (const char*)&one,
 #endif
                      sizeof(one)) < 0) {
-        evutil_closesocket(fd);
         return false;
       }
     }
     if (evutil_make_listen_socket_reuseable(fd) < 0) {
-      evutil_closesocket(fd);
       return false;
     }
 #ifdef __CYGWIN__
@@ -570,7 +645,6 @@ bool init_user_conn() {
       if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (void*)&zero, sizeof(zero)) == -1) {
         debug_message("socket_create: setsockopt error: %s.\n",
                       evutil_socket_error_to_string(evutil_socket_geterror(fd)));
-        evutil_closesocket(fd);
         return false;
       }
     }
@@ -604,7 +678,12 @@ bool init_user_conn() {
       /*
        * fill in socket address information.
        */
-      struct addrinfo* res;
+      struct addrinfo* res = nullptr;
+      DEFER {
+        if (res) {
+          evutil_freeaddrinfo(res);
+        }
+      };
 
       char service[NI_MAXSERV];
       snprintf(service, sizeof(service), "%u", port.port);
@@ -630,7 +709,7 @@ bool init_user_conn() {
       } else {
         ret = evutil_getaddrinfo(nullptr, service, &hints, &res);
       }
-      if (ret) {
+      if (ret || !res) {
         debug_message("init_user_conn: getaddrinfo error: %s \n", evutil_gai_strerror(ret));
         return false;
       }
@@ -638,8 +717,6 @@ bool init_user_conn() {
       if (bind(fd, res->ai_addr, res->ai_addrlen) == -1) {
         debug_message("init_user_conn: bind error: %s.\n",
                       evutil_socket_error_to_string(evutil_socket_geterror(fd)));
-        evutil_closesocket(fd);
-        evutil_freeaddrinfo(res);
         return false;
       }
 
@@ -648,7 +725,6 @@ bool init_user_conn() {
         SSL_CTX* ctx = tls_server_init(port.tls_cert, port.tls_key);
         if (!ctx) {
           debug_message("Unable to create TLS context.\n");
-          evutil_closesocket(fd);
           return false;
         }
         port.ssl = ctx;
@@ -657,7 +733,6 @@ bool init_user_conn() {
       debug_message("Accepting %s%s connections on %s.\n", port_kind_name(port.kind),
                     !port.tls_cert.empty() ? "(TLS)" : "",
                     sockaddr_to_string(res->ai_addr, res->ai_addrlen));
-      evutil_freeaddrinfo(res);
     }
 
     // Listen on connection event
@@ -668,6 +743,7 @@ bool init_user_conn() {
       debug_message("listening failed: %s !", evutil_socket_error_to_string(EVUTIL_SOCKET_ERROR()));
       return false;
     }
+    fd_owned = false;
     port.ev_conn = conn;
     port.fd = fd;
     if (port.kind == PORT_TYPE_WEBSOCKET) {

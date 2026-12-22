@@ -17,11 +17,15 @@
 #include <gtest/gtest.h>
 #include <fcntl.h>
 #ifdef _WIN32
+#include <direct.h>
 #include <io.h>
 #endif
 
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -212,10 +216,19 @@ struct Token {
 // both environments in one process).
 static bool g_test_env_inited = false;
 
+static void unlink_test_file(const std::string& p) {
+  if (unlink(p.c_str()) != 0 && errno != ENOENT) {
+    ADD_FAILURE() << "unlink " << p << ": " << strerror(errno);
+  }
+}
+
 static std::vector<Token> TokenizeSession(bool keep_macros, const std::string& source,
                                           const char* filename = "test") {
   if (!g_test_env_inited) {
-    chdir(TESTSUITE_DIR);
+    if (chdir(TESTSUITE_DIR) != 0) {
+      ADD_FAILURE() << "chdir(" << TESTSUITE_DIR << "): " << strerror(errno);
+      return {};
+    }
     config_init();
     init_strings();
     init_identifiers();
@@ -1169,6 +1182,23 @@ int v = ((f(1, 2)) > (g(3, 4)) ? (f(1, 2)) : (g(3, 4)));
 )");
 }
 
+TEST(Preprocessor, FunctionMacroParamListSpacingAndKeywords) {
+  // Blanks around parameters and an empty list with a blank are fine, and a
+  // parameter may be named like a keyword: it is a word to the preprocessor.
+  EXPECT_EQ(pp(R"(
+#define ADD( a ,b ) ((a) + (b))
+#define ONE( ) 1
+#define KW(int, string) ((int) + (string))
+int v = ADD(1, 2) + ONE() + KW(3, 4);
+)"),
+            R"(
+
+
+
+int v = ((1) + (2)) + 1 + ((3) + (4));
+)");
+}
+
 // ---------------------------------------------------------------------------
 // 4. Comment stripping
 // ---------------------------------------------------------------------------
@@ -1992,7 +2022,15 @@ INSTANTIATE_TEST_SUITE_P(
                       // (RedefDifferentBody removed: redefining a macro is a non-fatal
                       // warning now, not an error -- see RedefinitionIsAllowedWithWarning.)
                       ErrorCase{"EmptyIfExpr", "#if\nint x;\n#endif\n"},
-                      ErrorCase{"TernaryMissingColon", "#if 1 ? 2\nint x;\n#endif\n"}),
+                      ErrorCase{"TernaryMissingColon", "#if 1 ? 2\nint x;\n#endif\n"},
+                      // A macro parameter list is identifiers separated by commas.
+                      ErrorCase{"MacroParamMissingComma", "#define F(a b) a\n"},
+                      ErrorCase{"MacroParamNotIdentifier", "#define F(1) 1\n"},
+                      ErrorCase{"MacroParamStrayChar", "#define F(@) x\n"},
+                      ErrorCase{"MacroParamTrailingComma", "#define F(a,) a\n"},
+                      ErrorCase{"MacroParamLeadingComma", "#define F(,b) b\n"},
+                      ErrorCase{"MacroParamUnclosed", "#define F(a\n"},
+                      ErrorCase{"MacroParamUnclosedAfterComma", "#define F(a,\n"}),
     [](const ::testing::TestParamInfo<ErrorCase>& i) { return i.param.name; });
 
 // ---------------------------------------------------------------------------
@@ -2045,7 +2083,7 @@ TEST(Preprocessor, IncludeWithTrailingComment) {
   }
   NormalizedString out =
       pp("#include \"zz_inc_trail.h\" /* gets mud info */\nint x = FROM_TRAIL;\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   EXPECT_EQ(num_parse_error, 0);
   EXPECT_EQ(out, "int x = 7;");
 }
@@ -2070,7 +2108,7 @@ TEST(Preprocessor, IncludeLineCommentTail) {
   }
   NormalizedString out =
       pp("#include \"zz_inc_tail2.h\" // trailing line comment\nint z = TAIL2;\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   EXPECT_EQ(num_parse_error, 0);
   EXPECT_EQ(out, "int z = 9;");
 }
@@ -2089,7 +2127,7 @@ TEST(Diagnostics, IncludeProvenanceNote) {
     inc << "#error exploded inside include\n";
   }
   pp("int a;\nint b;\n#include \"zz_diag_include_test.h\"\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   ASSERT_FALSE(compiler_diags.empty());
   const Diagnostic& d = compiler_diags.back();
   EXPECT_NE(d.message.find("exploded inside include"), std::string::npos);
@@ -2103,6 +2141,72 @@ TEST(Diagnostics, IncludeProvenanceNote) {
   EXPECT_NE(r.find("In file included from "), std::string::npos);
   EXPECT_NE(r.find(":3:\n"), std::string::npos);
   EXPECT_LT(r.find("In file included from"), r.find("error:"));
+}
+
+TEST(Diagnostics, IncludeEndingInDeadBranchResumesTheIncluder) {
+  // A header that ends inside a false #if is reported unterminated, and its
+  // levels are dropped -- and the scanner must leave skip mode with them,
+  // or the rest of the includer is silently skipped and its own errors are
+  // never reported.
+  std::string inc_path = std::string(TESTSUITE_DIR) + "/zz_diag_dead_tail.h";
+  {
+    std::ofstream inc(inc_path);
+    inc << "#if 0\nint dead;\n";
+  }
+  pp("#include \"zz_diag_dead_tail.h\"\n#error after the include\n");
+  unlink_test_file(inc_path);
+  bool unterminated = false, after = false;
+  for (const Diagnostic& d : compiler_diags) {
+    unterminated |= d.message.find("unterminated conditional") != std::string::npos;
+    after |= d.message.find("after the include") != std::string::npos;
+  }
+  EXPECT_TRUE(unterminated);
+  EXPECT_TRUE(after);
+}
+
+TEST(Diagnostics, IncludeEndingInDeadBranchInsideACommentResumesTheIncluder) {
+  // The same, with the header also leaving a block comment open: the dead
+  // branch's skip mode is then saved UNDER the comment state, and still has
+  // to go when the header's levels do.
+  std::string inc_path = std::string(TESTSUITE_DIR) + "/zz_diag_dead_comment.h";
+  {
+    std::ofstream inc(inc_path);
+    inc << "#if 0\n#define X /* open\n";
+  }
+  pp("#include \"zz_diag_dead_comment.h\"\nint a;\n#error after the include\n");
+  unlink_test_file(inc_path);
+  bool unterminated = false, after = false;
+  for (const Diagnostic& d : compiler_diags) {
+    unterminated |= d.message.find("unterminated conditional") != std::string::npos;
+    after |= d.message.find("after the include") != std::string::npos;
+  }
+  EXPECT_TRUE(unterminated);
+  EXPECT_TRUE(after);
+}
+
+TEST(Diagnostics, ConstructsEndWithTheIncludedFile) {
+  // A comment a header leaves open ends with the header ("End of file in a
+  // comment"), like any construct: it does not run on into the includer.
+  // It used to -- and here it carried a dead-branch #define with it, which
+  // then finished as LIVE code in the includer and defined G.
+  std::string inc_path = std::string(TESTSUITE_DIR) + "/zz_diag_dead_define.h";
+  {
+    std::ofstream inc(inc_path);
+    inc << "#if 0\n#define G 7 /* dead\n";
+  }
+  pp("#include \"zz_diag_dead_define.h\"\n#ifdef G\n#error G leaked\n#endif\n"
+     "#error after the include\n");
+  unlink_test_file(inc_path);
+  bool eof_in_header = false, leaked = false, after = false;
+  for (const Diagnostic& d : compiler_diags) {
+    eof_in_header |= d.message.find("End of file in a comment") != std::string::npos &&
+                     d.file.find("zz_diag_dead_define.h") != std::string::npos;
+    leaked |= d.message.find("G leaked") != std::string::npos;
+    after |= d.message.find("after the include") != std::string::npos;
+  }
+  EXPECT_TRUE(eof_in_header);  // the comment ends with the header
+  EXPECT_FALSE(leaked);        // the dead #define stays dead
+  EXPECT_TRUE(after);          // and the includer is scanned normally
 }
 
 TEST(Diagnostics, ExpansionChainNote) {
@@ -2146,7 +2250,7 @@ TEST(Diagnostics, ExpansionInsideIncludeCombined) {
     inc << "int v = KABOOM;\n";
   }
   pp("#include \"zz_diag_combo_test.h\"\n");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   ASSERT_FALSE(compiler_diags.empty());
   const Diagnostic& d = compiler_diags.back();
   ASSERT_FALSE(d.included_from.empty());
@@ -2422,6 +2526,50 @@ string s = "a##b";
 
 TEST(Preprocessor, PredefinedDir) {
   EXPECT_EQ(pp("string d = __DIR__;", "mydir/myfile.c"), "string d = \"/mydir/\";");
+}
+
+TEST(Preprocessor, FileAndDirInsideIncludeNameCompilingObject) {
+  // Historical MudOS/FluffOS meaning (#1449): __FILE__/__DIR__ name the
+  // object being compiled even when they appear inside an #include'd
+  // header. A shared header that builds paths with __DIR__ must resolve
+  // relative to the including object, not the header. __LINE__ stays live.
+  //
+  // The header lives in a DIFFERENT directory than the compiling object
+  // so a regression to live-scan current_file would yield a different
+  // __DIR__. Absolute #include so the no-master unit-test harness can
+  // open it (quoted relative includes from a nested virtual filename
+  // produce a leading-/ FS path that open() cannot resolve here).
+  std::string inc_dir = std::string(TESTSUITE_DIR) + "/zzprobe";
+  // MinGW's mkdir() takes only the path (direct.h); POSIX needs the mode.
+#ifdef _WIN32
+  int mkdir_rc = _mkdir(inc_dir.c_str());
+#else
+  int mkdir_rc = mkdir(inc_dir.c_str(), 0755);
+#endif
+  ASSERT_TRUE(mkdir_rc == 0 || errno == EEXIST)
+      << "mkdir " << inc_dir << ": " << strerror(errno);
+  std::string inc_path = inc_dir + "/zz_file_dir_inc.h";
+  {
+    std::ofstream inc(inc_path);
+    ASSERT_TRUE(inc.good()) << "failed to write " << inc_path;
+    inc << "string hdr_file = __FILE__;\n";
+    inc << "string hdr_dir = __DIR__;\n";
+    inc << "int hdr_line = __LINE__;\n";
+  }
+  NormalizedString out = pp(
+      "#include \"/zzprobe/zz_file_dir_inc.h\"\n"
+      "string top = __FILE__;\n",
+      "single/tests/zz_probe.lpc");
+  EXPECT_EQ(unlink(inc_path.c_str()), 0) << "unlink " << inc_path << ": " << strerror(errno);
+  EXPECT_EQ(rmdir(inc_dir.c_str()), 0) << "rmdir " << inc_dir << ": " << strerror(errno);
+  EXPECT_EQ(num_parse_error, 0);
+  // Both the header's and the top-level __FILE__ name the compiling object
+  // (/single/tests/...), NOT the header (/zzprobe/...).
+  EXPECT_EQ(out,
+            "string hdr_file = \"/single/tests/zz_probe.lpc\"; "
+            "string hdr_dir = \"/single/tests/\"; "
+            "int hdr_line = 3; "
+            "string top = \"/single/tests/zz_probe.lpc\";");
 }
 
 TEST(Preprocessor, IfdefDir) {
@@ -2785,7 +2933,7 @@ TEST(PreprocessorSession, ErrorsResetPerChunk) {
 static void ensure_compile_env() {
   static bool booted = false;
   if (!booted) {
-    chdir(TESTSUITE_DIR);
+    ASSERT_EQ(chdir(TESTSUITE_DIR), 0);
     init_main("etc/config.test");
     vm_start();
     current_object = master_ob;
@@ -2800,7 +2948,10 @@ static FILE* source_as_file(const char* src) {
   // coverity[secure_temp] - tmpfile() opens O_EXCL and unlinks immediately;
   // there is no pathname window to exploit. Kept for Windows-CI portability.
   FILE* f = tmpfile();
-  EXPECT_NE(f, nullptr);
+  if (!f) {
+    ADD_FAILURE() << "tmpfile() failed";
+    return nullptr;
+  }
   EXPECT_EQ(fwrite(src, 1, strlen(src), f), strlen(src));
   rewind(f);
   return f;
@@ -2810,7 +2961,13 @@ TEST(CompileEntry, CompileFileFdSuccess) {
   ensure_compile_env();
   // The zero-copy fd path end to end: a real file, compiled by fd.
   FILE* f = source_as_file("int f() { return 40 + 2; }\n");
-  program_t* prog = compile_file_fd(fileno(f), "/fd_success");
+  ASSERT_NE(f, nullptr);
+  int fd = fileno(f);
+  if (fd < 0) {
+    fclose(f);
+    FAIL() << "fileno() failed";
+  }
+  program_t* prog = compile_file_fd(fd, "/fd_success");
   fclose(f);
   ASSERT_NE(prog, nullptr);
   deallocate_program(prog);
@@ -2832,6 +2989,33 @@ TEST(CompileEntry, TotalLinesAccumulatesOrdinarySource) {
   ASSERT_NE(prog, nullptr);
   EXPECT_GE(total_lines - before, 4);
   deallocate_program(prog);
+}
+
+// Bison error recovery discards productions whose mid-rule action had opened
+// a scope (a lambda's locals and function context, a block's locals, a
+// catch's context). grammar.y's %destructors close each one when that
+// happens; before them the scope stayed open and the locals count went
+// wrong, which pop_n_locals() and rule_block() then had to clamp (the fuzzer
+// found it as a crash before the clamps). The clamps stay as a backstop and
+// count every time they fire: these inputs must no longer need them.
+TEST(CompileEntry, ErrorRecoveryClosesOpenedScopes) {
+  ensure_compile_env();
+  const char* const inputs[] = {
+      "void f() { for (int i = 0; ; ) { function(); } }\n",
+      "void f() { int a; mixed g = function (int x, ) { return x; }; }\n",
+      "void f() { mixed e = catch { int y = ; }; int z; }\n",
+      "void f() { while (1) { int q = ; } int w; }\n",
+      "void f() { int k; mixed h = (: k + :); }\n",
+  };
+  for (const char* src : inputs) {
+    int const before = g_compile.locals_count_clamps;
+    program_t* prog = compile_file(src, "/scope_recovery");
+    EXPECT_EQ(prog, nullptr) << src;
+    if (prog) {
+      deallocate_program(prog);
+    }
+    EXPECT_EQ(g_compile.locals_count_clamps, before) << src;
+  }
 }
 
 TEST(CompileEntry, CompileFileFdBadFdThenViewStillWorks) {
@@ -2888,7 +3072,7 @@ TEST(CompileEntry, InheritInsideIncludeAbortsCleanly) {
   }
   program_t* prog =
       compile_file("#include \"zz_inh_abort.h\"\nint after() { return 1; }\n", "/inh_abort");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   EXPECT_EQ(prog, nullptr);  // abandoned for the inherit reload
   if (inherit_file) {        // consume the handoff like load_object does
     FREE(inherit_file);
@@ -2921,7 +3105,7 @@ TEST(CompileEntry, FatalInsideIncludeAbortsCleanly) {
     restore_context(&econ);
   }
   pop_context(&econ);
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   EXPECT_EQ(bad, nullptr);
   program_t* good = compile_file("int ok2() { return 3; }\n", "/after_fatal_inc");
   ASSERT_NE(good, nullptr);
@@ -2967,7 +3151,7 @@ TEST(CompileEntry, ReturnConstantInsideIncludedHeaderGetsCorrectLine) {
       "#include \"zz_line_attr_header.h\"\n"
       "int use_it() { return header_fn(); }\n",
       "/line_attr_return_const");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   ASSERT_NE(prog, nullptr);
 
   function_t* func = find_function_by_name(prog, "header_fn");
@@ -2995,7 +3179,7 @@ TEST(CompileEntry, ImplicitReturnInsideIncludedHeaderGetsCorrectLine) {
       "#include \"zz_line_attr_header2.h\"\n"
       "int use_it2() { header_fn_empty(); return 1; }\n",
       "/line_attr_implicit_return");
-  unlink(inc_path.c_str());
+  unlink_test_file(inc_path);
   ASSERT_NE(prog, nullptr);
 
   function_t* func = find_function_by_name(prog, "header_fn_empty");
@@ -3054,8 +3238,8 @@ TEST(CompileEntry, IncludeEmptyFileAndNoTrailingNewline) {
   }  // no trailing \n
   NormalizedString out =
       pp("#include \"zz_empty.h\"\n#include \"zz_nonl.h\"\nint v = NONL_VALUE;\n");
-  unlink(p1.c_str());
-  unlink(p2.c_str());
+  unlink_test_file(p1);
+  unlink_test_file(p2);
   EXPECT_EQ(num_parse_error, 0);
   EXPECT_EQ(out, "int v = 5;");
 }
@@ -3108,7 +3292,7 @@ TEST(CompileEntry, IncludeDepthLimitCleanError) {
     f << "#include \"zz_selfinc.h\"\n";
   }
   program_t* bad = compile_file("#include \"zz_selfinc.h\"\nint x;\n", "/deep_inc");
-  unlink(p.c_str());
+  unlink_test_file(p);
   EXPECT_EQ(bad, nullptr);
   program_t* good = compile_file("int ok5() { return 5; }\n", "/after_deep");
   ASSERT_NE(good, nullptr);
@@ -3122,10 +3306,22 @@ TEST(CompileEntry, IncludeDepthLimitCleanError) {
 static std::string run_stage_dump(const char* src, bool pp_form) {
   ensure_compile_env();
   FILE* in = source_as_file(src);
+  if (!in) return {};
   // coverity[secure_temp] - see source_as_file.
   FILE* out = tmpfile();  // portable capture (open_memstream is not)
-  EXPECT_NE(out, nullptr);
-  bool ok = lpc_dump_stage_tokens(fileno(in), "/stage_test", pp_form, out);
+  if (!out) {
+    fclose(in);
+    ADD_FAILURE() << "tmpfile() failed";
+    return {};
+  }
+  int const in_fd = fileno(in);
+  if (in_fd < 0) {
+    fclose(in);
+    fclose(out);
+    ADD_FAILURE() << "fileno() failed";
+    return {};
+  }
+  bool ok = lpc_dump_stage_tokens(in_fd, "/stage_test", pp_form, out);
   fclose(in);
   EXPECT_TRUE(ok);
   std::string result;
@@ -3263,4 +3459,71 @@ TEST(CompileArenaOwnership, DropArenaStateBeforeArenaDiesIsSafe) {
   compiler_drop_arena_state();
   EXPECT_TRUE(compiler_diags.empty());
   // `arena` destructs at end of scope now that nothing references it.
+}
+
+// ---------------------------------------------------------------------------
+// Issue #1413: a statically-float value truncated into an int slot used to be
+// silent. The coercion itself is deliberate (#1303); only the warning is new.
+// ---------------------------------------------------------------------------
+static int float_truncation_warnings(const char* src, const char* name) {
+  ensure_compile_env();
+  program_t* prog = compile_file(src, name);
+  EXPECT_NE(prog, nullptr) << "source must still compile: " << src;
+  int n = 0;
+  for (const auto& d : compiler_diags) {
+    if (d.is_warning && d.message.find("truncated to int") != std::string::npos) {
+      n++;
+    }
+  }
+  if (prog) {
+    deallocate_program(prog);
+  }
+  return n;
+}
+
+TEST(FloatTruncationWarning, WarnsOnInitializerAssignOpAssignAndReturn) {
+  EXPECT_EQ(1, float_truncation_warnings("int g = 2.75;\n", "/ft_global_init"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { int b = 2.75; return b; }\n", "/ft_local_init"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { int b; b = 2.75; return b; }\n", "/ft_assign"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { int x = 1000; x *= 0.85; return x; }\n",
+                                         "/ft_mul_eq"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { int c = 7; c -= 0.85; return c; }\n",
+                                         "/ft_sub_eq"));
+  EXPECT_EQ(1, float_truncation_warnings("int f() { return 2.75; }\n", "/ft_return"));
+  // A float EXPRESSION (not a literal) is just as lossy, even when its value
+  // happens to be whole at runtime.
+  EXPECT_EQ(1, float_truncation_warnings("int f(float g) { return g * 2.0; }\n", "/ft_expr"));
+}
+
+TEST(FloatTruncationWarning, SilentWhenNothingIsLostOrIntentionIsExplicit) {
+  // A literal with no fractional part loses nothing.
+  EXPECT_EQ(0, float_truncation_warnings("int i = 2.0;\n", "/ft_whole_literal"));
+  // to_int() is the explicit spelling and returns an int.
+  EXPECT_EQ(0, float_truncation_warnings("int f(float g) { int i = to_int(g); return i; }\n",
+                                         "/ft_to_int"));
+  EXPECT_EQ(0, float_truncation_warnings("int f(float g) { return to_int(g * 0.85); }\n",
+                                         "/ft_to_int_return"));
+  // Untyped / float destinations never truncate.
+  EXPECT_EQ(0, float_truncation_warnings("mixed m = 2.75;\n", "/ft_mixed"));
+  EXPECT_EQ(0, float_truncation_warnings("float f = 2;\nfloat g = 2.75;\n", "/ft_float_dest"));
+  EXPECT_EQ(0, float_truncation_warnings("float f() { return 2.75; }\n", "/ft_float_return"));
+  // An int RHS into an int slot is the ordinary case.
+  EXPECT_EQ(0, float_truncation_warnings("int f() { int x = 1000; x *= 85; return x; }\n",
+                                         "/ft_int_mul"));
+}
+
+TEST(FloatTruncationWarning, NotStaticallyFloatDoesNotWarn) {
+  // call_other / index results are statically mixed: the dynamic op= coercion
+  // (#1365, #1384) has no static type to be sure of, so it stays quiet.
+  EXPECT_EQ(0, float_truncation_warnings(
+                   "int f(object o, mapping m) { int x = 5; x += o->get(); x += m[\"k\"]; "
+                   "return x; }\n",
+                   "/ft_dynamic"));
+}
+
+TEST(FloatTruncationWarning, NoWarningsPragmaSuppresses) {
+  EXPECT_EQ(0, float_truncation_warnings("#pragma no_warnings\nint f() { return 2.75; }\n",
+                                         "/ft_pragma"));
+  // ...and the pragma does not leak into the next compile.
+  EXPECT_EQ(1, float_truncation_warnings("int f() { return 2.75; }\n", "/ft_after_pragma"));
 }

@@ -30,6 +30,22 @@ enum socket_option {
 
 constexpr int NUM_SOCKET_OPTIONS = 5;
 
+/*
+ * An efun socket's lifecycle (lpc_socket_t::state), changed only through
+ * socket_set_state(), which asserts the edge on Debug builds:
+ *
+ *   CLOSED --create--> UNBOUND --bind--> BOUND --listen--> LISTEN
+ *   CLOSED --accept--> HANDSHAKE (TLS) | DATA_XFER
+ *   CLOSED --external_start() pipe--> DATA_XFER
+ *   UNBOUND | BOUND --connect--> HANDSHAKE (TLS) | DATA_XFER
+ *   HANDSHAKE --TLS done--> DATA_XFER
+ *   any open --socket_close() with unsent data--> FLUSHING
+ *   anything --clear_socket()--> CLOSED
+ *
+ * CLOSED and FLUSHING are not open (socket_is_open()): to the mudlib a
+ * flushing socket is already closed, the driver is only finishing its
+ * writes. A CLOSED slot is free for reuse.
+ */
 enum socket_state {
   STATE_CLOSED,
   STATE_FLUSHING,
@@ -66,6 +82,9 @@ struct lpc_socket_t {
   char* w_buf;
   int w_off;
   int w_len;
+  char u8_carry[4]; /* text-mode STREAM/STREAM_TLS: incomplete trailing UTF-8
+                       sequence held back from the previous read (0..3 bytes) */
+  int u8_carry_len;
   struct event* ev_read;
   struct event* ev_write;
   struct lpc_socket_event_data* ev_data;
@@ -78,7 +97,7 @@ enum socket_flags {
   S_RELEASE = 0x001,
   S_BLOCKED = 0x002,
   S_HEADER = 0x004,
-  S_WACCEPT = 0x008,
+  /* 0x008 was S_WACCEPT: set and cleared, never tested. */
   S_BINARY = 0x010,
   S_READ_FP = 0x020,
   S_WRITE_FP = 0x040,
@@ -87,6 +106,8 @@ enum socket_flags {
   S_LINKDEAD = 0x200,
   S_TLS_SUPPORT = 0x400,
   S_TLS_IS_SERVER = 0x800,
+  /* socket_close() is running this socket's close callback (see there). */
+  S_CLOSING = 0x1000,
 };
 
 array_t* socket_status(int);
@@ -114,6 +135,7 @@ int socket_release(int, object_t*, svalue_t*);
 int socket_acquire(int, svalue_t*, svalue_t*, svalue_t*);
 const char* socket_error(int);
 int find_new_socket(void);
+void socket_set_state(int fd, socket_state to);
 void set_read_callback(int, svalue_t*);
 void set_write_callback(int, svalue_t*);
 void set_close_callback(int, svalue_t*);

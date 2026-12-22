@@ -2,12 +2,15 @@
 
 #include "vm/vm.h"
 #include "vm/internal/base/machine.h"
+#include "vm/internal/base/vm_stack.h"
 #include "compiler/internal/compiler.h"
 #include "compiler/internal/lexer.h"
 #include "base/internal/scratchpad.h"
 #include "compiler/internal/generate.h"
 #include "compiler/internal/grammar_rules.h"
+#include "debugger/debug_hook.h"
 
+#include <cstddef>
 #include <fmt/format.h>
 
 extern int context;       // defined in grammar.autogen.cc (via grammar.y preamble)
@@ -276,6 +279,42 @@ void rule_func(parse_node_t** function, LPC_INT type, LPC_INT optional_star, con
     fun = define_new_function(identifier, argument.num_arg, max_num_locals - argument.num_arg,
                               *func_types, PACKED_TYPE_BASIC(type) | optional_star);
     if (fun != -1) {
+      // Snapshot local/argument names for the debugger's variable inspector
+      // (DESIGN.md section 9) before free_all_local_names() discards them
+      // below. Captured at the top of this block, before the
+      // default-argument-closure loop, so an early `return` from that loop on
+      // a compile error can't skip it.
+      //
+      // The names are SHARED strings held by the debugger's own table, never
+      // interned into this program's string table: the program compiles to
+      // the same bytecode and strings whether or not a debugger is configured.
+      //
+      // Indexed by runtime_index, NOT array position: a local declared inside
+      // a for()/switch() block that already closed was dropped from
+      // locals_ptr[] by pop_n_locals() (so it can't be captured here) without
+      // giving its slot back to max_num_locals -- the slot stays reserved for
+      // this function. Those slots stay nullptr (argN/localN in the debugger).
+      if (max_num_locals > 0 && !FUNCTION_PROG(fun) && mem_block[A_LOCAL_NAMES].block) {
+        int const total = max_num_locals;
+        auto* names = reinterpret_cast<lpc_local_names_t*>(
+            DMALLOC(offsetof(lpc_local_names_t, names) + total * sizeof(const char*),
+                    TAG_LOCAL_NAMES, "rule_func: local_names"));
+        names->count = total;
+        for (int li = 0; li < total; li++) {
+          names->names[li] = nullptr;
+        }
+        for (int li = 0; li < current_number_of_locals; li++) {
+          int const slot = locals_ptr[li].runtime_index;
+          const char* lname = locals_ptr[li].ihe ? locals_ptr[li].ihe->name : nullptr;
+          if (slot >= 0 && slot < total && !names->names[slot] && lname && lname[0] != '\0') {
+            names->names[slot] = make_shared_string(lname);
+          }
+        }
+        lpc_local_names_t*& slot_names = FUNC_LOCAL_NAMES(FUNCTION_TEMP(fun)->u.index);
+        lpc_local_names_free(slot_names);  // a redefinition replaces an earlier capture
+        slot_names = names;
+      }
+
       *function = new_node_no_line();
       (*function)->kind = NODE_FUNCTION;
       (*function)->v.number = fun;
@@ -440,7 +479,7 @@ LPC_INT rule_loop_open() {
    * catch{}/time_expression{} still cannot park), while SPECIAL_CONTEXT
    * does NOT: break/continue targeting this loop never crosses the catch
    * boundary, and rejecting it would break ordinary mudlib code. */
-  context = (context & NO_SUSPEND_CONTEXT) | LOOP_CONTEXT;
+  context = (context & (NO_SUSPEND_CONTEXT | KEEP_ERRORS_CONTEXT)) | LOOP_CONTEXT;
   return saved;
 }
 
@@ -449,7 +488,7 @@ LPC_INT rule_special_context_open() {
   /* catch{} / time_expression{}: break/continue may not cross out of it
    * (SPECIAL_CONTEXT), and nothing inside may suspend, at any nesting
    * depth (NO_SUSPEND_CONTEXT, which loops/switches carry through) */
-  context = SPECIAL_CONTEXT | NO_SUSPEND_CONTEXT;
+  context = SPECIAL_CONTEXT | NO_SUSPEND_CONTEXT | KEEP_ERRORS_CONTEXT;
   return saved;
 }
 
@@ -466,6 +505,45 @@ LPC_INT rule_tree_context_open() {
 }
 
 LPC_INT rule_block_open() { return (LPC_INT)current_number_of_locals; }
+
+// ============================================================================
+// Abandoned scopes. Each *_open() above saves state in a mid-rule action that
+// its production's own action restores when it reduces. When Bison error
+// recovery discards the production instead, the restore never ran, and the
+// rest of the compile saw a stale context, current_type, locals scope or
+// function context (pop_n_locals()'s clamp exists because of it). grammar.y's
+// %destructor calls these on every such discarded symbol, so each opened
+// scope is closed exactly once, by reduction or by discard.
+// ============================================================================
+
+void rule_context_abandon(LPC_INT saved_context) { context = saved_context; }
+
+void rule_special_context_abandon(LPC_INT saved) {
+  context = SAVED_CONTEXT_FLAGS(saved);
+  current_type = SAVED_CONTEXT_TYPE(saved);
+}
+
+void rule_block_abandon(LPC_INT saved_locals) {
+  if (current_number_of_locals > saved_locals) {
+    // No "unused local" warnings: the block was thrown away by error
+    // recovery, and the compile is failing on the syntax error already.
+    pop_n_locals(current_number_of_locals - static_cast<int>(saved_locals), false);
+  }
+}
+
+void rule_switch_abandon(LPC_INT saved_context, LPC_INT saved_cases_size) {
+  context = saved_context;
+  if (mem_block[A_CASES].current_size > saved_cases_size) {
+    mem_block[A_CASES].current_size = saved_cases_size;
+  }
+}
+
+void rule_call_abandon(LPC_INT saved_context, LPC_INT saved_refs) {
+  context = saved_context;
+  num_refs = saved_refs;
+}
+
+void rule_dollar_abandon(function_context_t* saved) { current_function_context = saved; }
 
 void rule_number(parse_node_t** result, LPC_INT val) { CREATE_NUMBER(*result, val); }
 

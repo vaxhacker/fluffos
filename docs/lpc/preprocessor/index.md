@@ -39,3 +39,31 @@ The driver predefines macros describing itself and its configuration:
 package and one `__FEATURE__`-style macro per enabled option, among
 others. Predefined macros are **immutable**: both `#define` and
 `#undef` of a predefined name are compile errors.
+
+`__FILE__` and `__DIR__` name the **object being compiled**, even when
+they appear inside an `#include`d header. That is the long-standing
+MudOS/FluffOS meaning: a shared header that uses `__DIR__` builds paths
+relative to the including object, not the header itself. `__LINE__` is
+the live scan position (so it does track the header's lines). `#line`
+overrides the reported line (and optionally the diagnostic file name)
+but does not change `__FILE__`/`__DIR__`.
+
+### Tool boots: `__DRIVER_TOOL__`
+
+The tool binaries that boot a mudlib ([`lpcc`](/cli/lpcc),
+[`symbol`](/cli/symbol) and `lpcshell`) load the simul_efun object
+and the master and run [`epilog()`](/apply/master/epilog) exactly as the driver does. Each of
+them predefines `__DRIVER_TOOL__` as `1`; the driver itself does not.
+`lpcshell` additionally predefines `__LPCSHELL__` as `1`.
+
+The macro is in place when the master object compiles, so the master
+can branch on it in `epilog()` and keep boot-only work (boot counters,
+save files, boot signals) out of a tool run:
+
+```lpc
+#ifdef __DRIVER_TOOL__
+private nosave int tool_boot = 1;
+#else
+private nosave int tool_boot = 0;
+#endif
+```

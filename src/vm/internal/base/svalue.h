@@ -66,6 +66,12 @@ struct ref_t {
    * by the box. Unused refs leave this as T_NUMBER. `ref x[a..b]` is a
    * compile error (rule_expr_ref). */
   svalue_t index_sv;
+  /* Keep-alive for the container whose SLOT a transferred string-char box
+   * writes into (`ref a[i][j]`, `ref m[k][j]`, `ref c->s[j]`): sv holds only
+   * the string, and the box's owner is a raw pointer to that array item /
+   * mapping value / class member. Mappings are also locked here so the
+   * node cannot be deleted. T_NUMBER when unused. */
+  svalue_t parent_sv;
 };
 
 struct codepoint_lvalue_t;
@@ -164,6 +170,11 @@ typedef uint32_t lpc_type_t;
 #define STRING_CONSTANT 0u
 
 #define T_UNDEFINED 0x4u /* undefinedp() returns true */
+
+/* Subtype tag for T_LVALUE slots owned by F_FOREACH (live loop variable
+ * targets held on the stack for the duration of the loop body, not transient
+ * assignment or indexed lvalues). */
+#define LVALUE_FOREACH 0x1u
 
 /* utility function for manipulating svalues */
 
@@ -277,7 +288,8 @@ extern svalue_t const0, const1, const0u;
     MSTR_TAG_JOIN(ess_res, ess_ascii);                                                             \
   })
 
-/* <something that needs no free> + string svalue */
+/* <something that needs no free> + string svalue on the eval stack top.
+ * Requires `sp` (include vm_stack.h); VM/ops only. */
 #define SVALUE_STRING_ADD_LEFT(y, z)                                                              \
   SAFE({                                                                                          \
     const auto max_string_length = CONFIG_INT(__MAX_STRING_LENGTH__);                             \

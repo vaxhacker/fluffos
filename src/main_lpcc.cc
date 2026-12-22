@@ -15,6 +15,7 @@
 #include "compiler/internal/disassembler.h"
 #include "compiler/internal/stage_output.h"
 #include "compiler/internal/compiler.h"
+#include "compiler/internal/lexer_utils.h"
 #include <fcntl.h>
 #include "base/internal/rc.h"
 #include "base/internal/tracing.h"
@@ -104,6 +105,12 @@ static int lpcc_main(int argc, char** argv) {
 
   Tracer::end("init_main", EventCategory::DEFAULT);
 
+  // Tell the mudlib it is being booted by a driver tool rather than a live
+  // driver. The comment above the __LPCSHELL__ predefine in
+  // main_lpcshell.cc explains why this has to be a predefine registered
+  // before vm_start().
+  add_predefine("__DRIVER_TOOL__", -1, "1");
+
   // Start running.
   {
     ScopedTracer const tracer("vm_start");
@@ -122,7 +129,7 @@ static int lpcc_main(int argc, char** argv) {
     if (files.empty()) {
       std::string line;
       while (std::getline(std::cin, line)) {
-        if (!line.empty()) files.push_back(line);
+        if (!line.empty()) files.push_back(std::move(line));
       }
     }
     int failed = 0;
@@ -170,7 +177,22 @@ static int lpcc_main(int argc, char** argv) {
 
   if (flag_pp || flag_tokens) {
     // Pre-parse stages: drive the lexer+preprocessor directly, no object.
-    int fd = open(file, O_RDONLY);
+    //
+    // The path is a MUDLIB path, as it is for the compile below (find_object
+    // takes "/single/void.lpc" and "single/void.lpc" alike), and
+    // init_main() has already changed directory to the mudlib root. So a
+    // leading slash is dropped rather than handed to open(), which would
+    // look the file up at the filesystem root. A path that is not in the
+    // mudlib is still tried as given, so a real filesystem path keeps
+    // working.
+    const char* mudlib_path = file;
+    while (*mudlib_path == '/') mudlib_path++;
+    int fd = open(mudlib_path, O_RDONLY);
+    if (fd >= 0) {
+      file = mudlib_path;
+    } else {
+      fd = open(file, O_RDONLY);
+    }
     if (fd < 0) {
       fprintf(stderr, "lpcc: cannot open %s\n", file);
       return 1;
@@ -238,8 +260,10 @@ static int lpcc_main(int argc, char** argv) {
     for (int i = 0; i < static_cast<int>(obj->prog->num_strings); i++) {
       strs.push_back(obj->prog->strings[i]);
     }
-    nlohmann::json envelope = {
-        {"fluffos_lpcc", 1}, {"stage", "files"}, {"segments", seg}, {"strings", strs}};
+    nlohmann::json envelope = {{"fluffos_lpcc", 1},
+                               {"stage", "files"},
+                               {"segments", std::move(seg)},
+                               {"strings", std::move(strs)}};
     // LPC strings are arbitrary bytes; replace invalid UTF-8 instead of throwing.
     printf("%s\n",
            envelope.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace).c_str());

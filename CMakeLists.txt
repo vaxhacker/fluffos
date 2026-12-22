@@ -126,10 +126,78 @@ add_test(NAME testsuite
         WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
 set_tests_properties(testsuite PROPERTIES
         PASS_REGULAR_EXPRESSION "Checks succeeded\\."
-        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]"
+        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\];DRIVER_TOOL_PREDEFINED"
         TIMEOUT 600
         LABELS "testsuite"
         RESOURCE_LOCK "fluffos_external_ports")
+
+# The same suite with the source debugger enabled (no client attached): the
+# only path that exercises the compiler's local-name capture, and the Debug
+# build's check_memory() sweep of the debugger's tables, across every test
+# file. The config is config.test plus one line, regenerated only when the
+# result would change so reconfigures don't rewrite the file unnecessarily.
+file(READ "${CMAKE_SOURCE_DIR}/testsuite/etc/config.test" _fluffos_dbg_config)
+string(APPEND _fluffos_dbg_config
+       "\n# testsuite-debugger (CMakeLists.txt): the suite with the debugger enabled.\n"
+       "debugger port : 47118\n")
+set(_fluffos_dbg_config_path "${CMAKE_BINARY_DIR}/config.debugger.test")
+set(_fluffos_dbg_config_old "")
+if (EXISTS "${_fluffos_dbg_config_path}")
+  file(READ "${_fluffos_dbg_config_path}" _fluffos_dbg_config_old)
+endif ()
+if (NOT _fluffos_dbg_config STREQUAL _fluffos_dbg_config_old)
+  file(WRITE "${_fluffos_dbg_config_path}" "${_fluffos_dbg_config}")
+endif ()
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             "${CMAKE_SOURCE_DIR}/testsuite/etc/config.test")
+add_test(NAME testsuite-debugger
+        COMMAND $<TARGET_FILE:driver> "${_fluffos_dbg_config_path}" -ftest
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(testsuite-debugger PROPERTIES
+        PASS_REGULAR_EXPRESSION "Checks succeeded\\."
+        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\];DRIVER_TOOL_PREDEFINED"
+        TIMEOUT 600
+        LABELS "testsuite"
+        RESOURCE_LOCK "fluffos_external_ports")
+
+# do_move()'s cross-filesystem rename() fallback (copy_file() + unlink(),
+# src/packages/core/file.cc) only runs on EXDEV, which a single-filesystem
+# CI checkout never produces -- so nothing above exercises it. Force it via
+# an LD_PRELOAD stub that always fails rename(2) with EXDEV, and run just
+# the one LPC test that checks the fallback actually moves (not just
+# copies) the file. POSIX-only: EXDEV/LD_PRELOAD have no Windows equivalent
+# and do_move()'s fallback is reached differently there.
+if (NOT WIN32)
+  add_library(force_exdev_rename MODULE testsuite/tools/force_exdev_rename.c)
+  set_target_properties(force_exdev_rename PROPERTIES PREFIX "" OUTPUT_NAME "force_exdev_rename")
+
+  add_test(NAME testsuite-rename-exdev-fallback
+          COMMAND $<TARGET_FILE:driver> etc/config.test -ftest:single/tests/efuns/rename_exdev.lpc
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(testsuite-rename-exdev-fallback PROPERTIES
+          ENVIRONMENT "LD_PRELOAD=$<TARGET_FILE:force_exdev_rename>"
+          PASS_REGULAR_EXPRESSION "Checks succeeded\\."
+          FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]"
+          TIMEOUT 120
+          LABELS "testsuite")
+endif()
+
+# lpcc's pre-parse stages (-E, --tokens) open the source file themselves
+# instead of going through find_object(), and used to hand the argument
+# straight to open(): a mudlib-absolute path ("/single/void.lpc"), which
+# plain lpcc accepts, was looked up at the filesystem root and rejected with
+# "cannot open". Both spellings must reach the same file.
+add_test(NAME lpcc-stage-absolute-path
+        COMMAND $<TARGET_FILE:lpcc> -E etc/config.test /single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME lpcc-stage-relative-path
+        COMMAND $<TARGET_FILE:lpcc> -E etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcc-stage-absolute-path lpcc-stage-relative-path PROPERTIES
+        PASS_REGULAR_EXPRESSION "void virtual_start"
+        FAIL_REGULAR_EXPRESSION "cannot open"
+        TIMEOUT 120
+        LABELS "tools")
 
 # lpcshell drives the REPL binary itself in script mode against the same
 # mudlib: the wrapping it is being tested for (deciding whether typed text
@@ -177,6 +245,96 @@ set_tests_properties(lpcshell-predefine PROPERTIES
         TIMEOUT 120
         LABELS "lpcshell")
 
+# Each input is compiled as an object named lpcshell#N. main_lpcshell.cc used
+# to hand load_object_from_source() the name WITH a leading slash, which it
+# stores verbatim, while object names carry none: file_name(this_object())
+# came back as "//lpcshell#N" and find_object() of that found nothing.
+add_test(NAME lpcshell-object-name
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/object_name.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcshell-object-name PROPERTIES
+        PASS_REGULAR_EXPRESSION "LOOKUP_OK.*SLASH_OK"
+        FAIL_REGULAR_EXPRESSION "_BAD"
+        TIMEOUT 120
+        LABELS "lpcshell")
+
+# Which inputs lpcshell takes for a session-variable declaration
+# (MatchSingleDeclaration, main_lpcshell.cc). An assignment to a variable
+# whose name begins with a type keyword used to read as a declaration of the
+# rest of the name: `interval = 5;` declared and assigned `erval`, leaving
+# `interval` at its old value. And `int a = 1, b2 = 2;` used to fail with
+# "Undefined variable 'b2'" while still registering `a`; it now runs as a
+# statement, so `a` is a local and the last input does not know it. A comma
+# inside the initializer's brackets, literals (template literals included)
+# or comments is not a separator.
+add_test(NAME lpcshell-declarations
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/declarations.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(lpcshell-declarations PROPERTIES
+        PASS_REGULAR_EXPRESSION "PREFIX_OK.*POINTER_OK.*NESTED_COMMA_OK.*LITERAL_COMMA_OK.*Undefined variable 'a'"
+        FAIL_REGULAR_EXPRESSION "_BAD;Undefined variable 'b2'"
+        TIMEOUT 120
+        LABELS "lpcshell")
+
+# The eval-cost budget is a one-shot OS timer that only the Linux build has
+# (eval_limit.cc), and lpcshell never re-armed it, so the one armed at boot
+# kept counting for the whole session:
+#   - eval-budget: four inputs of 0.4s each under a 1s limit. They used to
+#     share one budget, so the third and fourth failed with "Eval
+#     interrupted". Each input now gets a whole budget.
+#   - idle-wait: the timer used to expire while the shell was only waiting
+#     for input; its signal interrupted the read, which read as end of
+#     input, and the shell exited 0 without running what came next.
+#   - eval-runaway: the budget is still ENFORCED -- an endless loop is
+#     stopped at the limit and the following input still runs.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_test(NAME lpcshell-eval-budget
+          COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval_budget.lpcs
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-eval-budget PROPERTIES
+          PASS_REGULAR_EXPRESSION "ONE.*TWO.*THREE.*FOUR"
+          FAIL_REGULAR_EXPRESSION "Eval interrupted"
+          TIMEOUT 120
+          LABELS "lpcshell")
+
+  add_test(NAME lpcshell-idle-wait
+          COMMAND sh lpcshell/idle_wait.sh $<TARGET_FILE:lpcshell>
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-idle-wait PROPERTIES
+          PASS_REGULAR_EXPRESSION "AFTER_WAIT"
+          TIMEOUT 120
+          LABELS "lpcshell")
+
+  add_test(NAME lpcshell-eval-runaway
+          COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval_runaway.lpcs
+          WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(lpcshell-eval-runaway PROPERTIES
+          PASS_REGULAR_EXPRESSION "cost limit reached.*STILL_ALIVE"
+          TIMEOUT 120
+          LABELS "lpcshell")
+endif ()
+
+# Every tool binary that boots the mudlib also predefines __DRIVER_TOOL__,
+# the one name a mudlib tests for "not a live driver" whichever tool it is.
+# single/master.lpc's epilog() prints this marker under the guard; the
+# `testsuite` run above fails on the same marker, which pins that the live
+# driver does NOT define it.
+add_test(NAME driver-tool-predefine-lpcshell
+        COMMAND $<TARGET_FILE:lpcshell> etc/config.test lpcshell/eval.lpcs
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME driver-tool-predefine-lpcc
+        COMMAND $<TARGET_FILE:lpcc> etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+add_test(NAME driver-tool-predefine-symbol
+        COMMAND $<TARGET_FILE:symbol> etc/config.test single/void.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(driver-tool-predefine-lpcshell
+                     driver-tool-predefine-lpcc
+                     driver-tool-predefine-symbol PROPERTIES
+        PASS_REGULAR_EXPRESSION "DRIVER_TOOL_PREDEFINED"
+        TIMEOUT 120
+        LABELS "tools")
+
 # Regression guard for a heap-use-after-free at clean process exit: a
 # statement that compiles successfully but produces a warning WITH an
 # attached fix-it (compiler_pending_fixits -> Diagnostic::fixits, a
@@ -211,6 +369,31 @@ set_tests_properties(lpcshell-warning-at-exit PROPERTIES
 # suite. Skipped when node or openssl is missing (Windows CI).
 find_program(NODE_EXECUTABLE node)
 find_program(OPENSSL_EXECUTABLE openssl)
+
+# End-to-end checks that need a LIVE event loop (the LPC suite runs inside
+# master::flag(), where no network event or async completion is serviced):
+# UTF-8 split across TCP reads (#1422) and nested async_read callbacks (#1421).
+# Label `e2e` so `ctest -LE testsuite` (CI unit tests) still runs it.
+if (NODE_EXECUTABLE)
+  add_test(NAME e2e-live
+          COMMAND "${NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/e2e-live.js"
+                  $<TARGET_FILE:driver> "${CMAKE_SOURCE_DIR}/testsuite")
+  set_tests_properties(e2e-live PROPERTIES
+          TIMEOUT 200
+          LABELS "e2e"
+          RESOURCE_LOCK "fluffos_external_ports")
+
+  if (PACKAGE_DEBUGGER)
+    add_test(NAME lpcdbg-live
+            COMMAND "${NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/lpcdbg-smoke.js"
+                    $<TARGET_FILE:driver> $<TARGET_FILE:lpcdbg> "${CMAKE_SOURCE_DIR}/testsuite")
+    set_tests_properties(lpcdbg-live PROPERTIES
+            TIMEOUT 120
+            LABELS "debugger"
+            RESOURCE_LOCK "fluffos_external_ports")
+  endif ()
+endif ()
+
 if (NODE_EXECUTABLE AND OPENSSL_EXECUTABLE)
   add_test(NAME ws-tls-reload
           COMMAND "${NODE_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/ws-tls-reload.js"

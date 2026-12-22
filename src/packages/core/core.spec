@@ -105,7 +105,7 @@ void set_this_user set_this_player(object | int);
 #endif
 
 string lower_case(string);
-string replace_string(string, string, string, ...);
+string replace_string(string, string, string, int | void, int | void);
 int restore_object(string, void | int);
 mixed save_object(string | int | void, void | int);
 string save_variable(mixed);
@@ -408,6 +408,8 @@ promise promise_all_settled(mixed *);
 int promise_cancel(promise);
 /* pending suspended async function frames, most recently parked last */
 mixed async_info(int default: 0);
+/* pending promises by creating object; like call_out_info(), a listing only */
+mapping *promise_info();
 /* a promise fulfilled on the next pass of the event loop, after the driver
    has polled sockets and fired due timers -- `await async_yield();` is the
    cooperative preemption point for a long async function */

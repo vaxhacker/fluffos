@@ -23,7 +23,7 @@ Two principles come before every specific rule:
    also the single most important rule of MaJerle's C guide.)
 
 The *layout* rules below are machine-enforced by the
-[LPC formatter](formatter) — run `testsuite/format.sh` and they are
+[LPC formatter](/lpc/formatter) — run `testsuite/format.sh` and they are
 applied for you; CI rejects unformatted testsuite code. The *naming and
 practice* rules are judgment calls the formatter deliberately does not
 touch.
@@ -39,6 +39,10 @@ touch.
   changes program behavior or meaning: string/template/heredoc
   literals, comments, and a trailing comment's line.
 * Preprocessor directives start at **column 0**, never indented.
+* `#include` and `inherit` keep written order. A later include is
+  not hoisted above inherit — the usual object header is
+  `#include <ansi.h>` then `inherit NPC;` then `#include "fight.h"`.
+  Do not sort or regroup includes.
 
 ### Braces
 
@@ -231,6 +235,6 @@ testsuite/format.sh --check    # verify only; CI runs this
 
 The formatter refuses to write any file whose output isn't
 token-equivalent to the input, literal-byte-identical, and idempotent,
-so running it is always safe. See the [formatter documentation](formatter)
+so running it is always safe. See the [formatter documentation](/lpc/formatter)
 for options, editor integration, and exactly what it does and does not
 change.

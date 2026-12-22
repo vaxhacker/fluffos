@@ -539,6 +539,10 @@
     "message": "MudOS、LPMUD、LPC",
     "description": "The label for the doc item 'MudOS, LPMUD, LPC' in sidebar 'docs', linking to the doc lpmud"
   },
+  "sidebar.docs.doc.Driver comparison & MudOS migration": {
+    "message": "驱动对比与 MudOS 迁移",
+    "description": "The label for the doc item 'Driver comparison & MudOS migration' in sidebar 'docs', linking to the doc driver-comparison"
+  },
   "sidebar.docs.doc.From zero to a running mud": {
     "message": "从零到一个能连上的 MUD",
     "description": "The label for the doc item 'From zero to a running mud' in sidebar 'docs', linking to the doc start"
@@ -2686,6 +2690,14 @@
   "sidebar.docs.doc.cli/lpcc": {
     "message": "lpcc — LPC compiler",
     "description": "The label for the doc item 'lpcc — LPC compiler' in sidebar 'docs', linking to the doc cli/lpcc"
+  },
+  "sidebar.docs.doc.cli/lpcshell": {
+    "message": "lpcshell — interactive LPC shell",
+    "description": "The label for the doc item 'lpcshell — interactive LPC shell' in sidebar 'docs', linking to the doc cli/lpcshell"
+  },
+  "sidebar.docs.doc.cli/lpcdbg": {
+    "message": "lpcdbg — interactive LPC debugger",
+    "description": "The label for the doc item 'lpcdbg — interactive LPC debugger' in sidebar 'docs', linking to the doc cli/lpcdbg"
   },
   "sidebar.docs.doc.cli/symbol": {
     "message": "symbol — LPC inspector",

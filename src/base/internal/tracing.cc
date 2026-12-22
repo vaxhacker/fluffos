@@ -14,6 +14,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif
+#ifdef __linux__
+#include <csignal>
+#include <pthread.h>
+#include "thirdparty/scope_guard/scope_guard.hpp"
+#endif
 
 #include "tracing.h"
 
@@ -58,7 +63,7 @@ Event::Event(std::string_view name, EventCategory category, const char* phase,
       category(category),
       phase(phase),
       name(name),
-      args(args) {}
+      args(std::move(args)) {}
 
 class TraceWriter {
  public:
@@ -81,44 +86,87 @@ class TraceWriter {
   void flush(const std::string& file);
 
  private:
+  // debug_message() is main-thread only, so a dump thread never logs: it
+  // queues what happened here and the main thread reports it.
+  struct DumpDone {
+    std::string filename;
+    long long ms;
+  };
+  void report_finished_dumps();
+
   std::mutex lock_;
   std::unique_ptr<std::vector<Event>> buffer_;
   std::vector<std::thread> dump_threads_;
+  std::mutex done_lock_;
+  std::vector<DumpDone> done_;
 };
 
+void TraceWriter::report_finished_dumps() {
+  std::vector<DumpDone> done;
+  {
+    std::lock_guard<std::mutex> const guard(done_lock_);
+    done.swap(done_);
+  }
+  for (const auto& d : done) {
+    debug_message("Dumped trace to file %s, cost %lld ms.\n", d.filename.c_str(), d.ms);
+  }
+}
+
 TraceWriter::~TraceWriter() {
-  std::lock_guard<std::mutex> const lock(lock_);
-  if (buffer_ && !buffer_->empty()) {
-    debug_message("Uncollected profiling events: %ld.\n", buffer_->size());
-  }
-  for (auto& t : dump_threads_) {
-    if (t.joinable()) {
-      t.join();
+  std::vector<std::thread> threads;
+  try {
+    std::lock_guard<std::mutex> const lock(lock_);
+    if (buffer_ && !buffer_->empty()) {
+      debug_message("Uncollected profiling events: %ld.\n", buffer_->size());
     }
+    threads.swap(dump_threads_);
+  } catch (...) {
   }
-  dump_threads_.clear();
+  auto join_all = [](std::vector<std::thread>& vec) {
+    for (auto& t : vec) {
+      try {
+        if (t.joinable()) {
+          t.join();
+        }
+      } catch (...) {
+      }
+    }
+    vec.clear();
+  };
+  join_all(threads);
+  join_all(dump_threads_);
+  try {
+    report_finished_dumps();
+  } catch (...) {
+  }
 }
 
 void TraceWriter::flush(const std::string& filename) {
+  report_finished_dumps();
+
   std::lock_guard<std::mutex> const guard(lock_);
 
   if (!buffer_ || buffer_->empty()) {
     return;
   }
 
+  // Open on the calling thread so a failure is logged from here.
+  auto file_ptr =
+      std::make_shared<std::ofstream>(filename, std::ofstream::out | std::ofstream::binary);
+  if (!*file_ptr) {
+    debug_message("Error opening file %s: .\n", filename.c_str());
+    buffer_.reset();
+    return;
+  }
+
   debug_message("Trace duration: %lf us, dumping %ld events to %s in separate thread.\n",
                 Tracer::timestamp(), buffer_->size(), filename.c_str());
 
-  auto dump = [current_buffer = std::move(buffer_), filename] {
+  auto dump = [this, current_buffer = std::move(buffer_), file_ptr = std::move(file_ptr),
+               filename] {
     auto begin = std::chrono::high_resolution_clock::now();
 
-    std::ofstream file(filename, std::ofstream::out | std::ofstream::binary);
-
-    if (!file) {
-      debug_message("Error opening file %s: .\n", filename.c_str());
-      current_buffer->clear();
-      return;
-    }
+    std::ofstream& file = *file_ptr;
 
     file << "[";
 
@@ -157,18 +205,29 @@ void TraceWriter::flush(const std::string& filename) {
     file << "\n"
          << "]";
 
-    auto dur_us = std::chrono::duration_cast<std::chrono::milliseconds>(
+    file.close();
+
+    auto dur_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::high_resolution_clock::now() - begin)
                       .count();
 
-    debug_message("[thread %lud]: Dump trace successfully to file %s, cost %lld ms.\n",
-                  get_current_thread_id(), filename.c_str(), dur_us);
+    std::lock_guard<std::mutex> const guard(done_lock_);
+    done_.push_back({filename, static_cast<long long>(dur_ms)});
   };
 
 #ifdef __EMSCRIPTEN__
   // No threads on WASM: write the trace synchronously.
   dump();
+  report_finished_dumps();
 #else
+#ifdef __linux__
+  sigset_t sig_mask;
+  sigset_t old_sig_mask;
+  sigemptyset(&sig_mask);
+  sigaddset(&sig_mask, SIGVTALRM);
+  pthread_sigmask(SIG_BLOCK, &sig_mask, &old_sig_mask);
+  DEFER { pthread_sigmask(SIG_SETMASK, &old_sig_mask, nullptr); };
+#endif
   this->dump_threads_.emplace_back(std::move(dump));
 #endif
 }
@@ -222,7 +281,10 @@ void Tracer::setThreadName(const std::string_view& name) {
 
 void Tracer::counter(const std::string_view& name, long n) {
   if (Tracer::enabled()) {
-    counter(name, {{name, n}});
+    // an explicit std::string key is required, otherwise the initializer list
+    // becomes a JSON array instead of the {name: value} object counter tracks
+    // are read from.
+    counter(name, std::optional<json>(json{{std::string(name), n}}));
   }
 }
 
@@ -258,8 +320,11 @@ ScopedTracerInner::ScopedTracerInner(const std::string& name, const EventCategor
 ScopedTracerInner::~ScopedTracerInner() {
   if (!this->event) return;
 
-  this->event->duration = Tracer::timestamp() - this->event->timestamp;
-  if (this->event->duration >= time_limit_usec) {
-    Tracer::log(std::move(*this->event));
+  try {
+    this->event->duration = Tracer::timestamp() - this->event->timestamp;
+    if (this->event->duration >= time_limit_usec) {
+      Tracer::log(std::move(*this->event));
+    }
+  } catch (...) {
   }
 }

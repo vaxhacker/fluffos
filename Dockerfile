@@ -4,7 +4,7 @@ RUN apk add --no-progress --no-cache \
     linux-headers gcc g++ clang-dev make cmake bash \
     mariadb-dev mariadb-static postgresql-dev sqlite-dev sqlite-static\
     openssl-dev openssl-libs-static zlib-dev zlib-static icu-dev icu-static \
-    pcre-dev bison git musl-dev libelf-static elfutils-dev zstd-static bzip2-static xz-static \
+    pcre2-dev bison git musl-dev libelf-static elfutils-dev zstd-static bzip2-static xz-static \
     pkgconf libffi-dev
 
 WORKDIR /build
@@ -27,7 +27,7 @@ RUN cmake .. -DMARCH_NATIVE=OFF -DSTATIC=ON \
 FROM alpine:3.18
 
 RUN apk add --no-progress --no-cache \
-    icu-data-full
+    icu-data-full tzdata
 
 WORKDIR /fluffos
 

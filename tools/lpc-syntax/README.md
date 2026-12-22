@@ -91,7 +91,8 @@ language-common rule so the repo reads as one style:
   comments two spaces off the code (`SpacesBeforeTrailingComments: 2`)
   with hand-aligned wider gaps preserved (`AlignTrailingComments` in
   spirit, without ever moving a comment), directives at column 0, no
-  include sorting.
+  include sorting or hoisting (`#include` / `inherit` keep source
+  order, including inherit-between-includes).
 * **LPC-specific by design**: `type *name` binds the `*` to the name
   (the opposite of `PointerAlignment: Left` -- LPC's `*` is the array
   marker, and the corpus writes `string *arr` ~5:1); array/mapping
@@ -160,4 +161,4 @@ after a tokenizer/format.mjs change touching comment/directive/macro-
 adjacent handling). This doesn't require `flex` (the pinned, committed
 lexer/parser sources are used if it's missing) but does need the usual
 driver dependencies (`libicu-dev`, `libjemalloc-dev`, a MySQL/MariaDB
-client dev package, `libpcre3-dev`) if they aren't already installed.
+client dev package, `libpcre2-dev`) if they aren't already installed.

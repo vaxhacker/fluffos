@@ -633,6 +633,12 @@
           },
           {
             "type": "doc",
+            "id": "efun/contrib/update_pluralize",
+            "key": "efun/contrib/update_pluralize",
+            "label": "update_pluralize"
+          },
+          {
+            "type": "doc",
             "id": "efun/contrib/upper_case",
             "key": "efun/contrib/upper_case",
             "label": "upper_case"
@@ -648,6 +654,18 @@
             "id": "efun/contrib/vowel",
             "key": "efun/contrib/vowel",
             "label": "vowel"
+          },
+          {
+            "type": "doc",
+            "id": "efun/contrib/zone_names",
+            "key": "efun/contrib/zone_names",
+            "label": "zone_names"
+          },
+          {
+            "type": "doc",
+            "id": "efun/contrib/zone_offset",
+            "key": "efun/contrib/zone_offset",
+            "label": "zone_offset"
           },
           {
             "type": "doc",
@@ -1376,6 +1394,49 @@
       },
       {
         "type": "category",
+        "key": "efun/hooks",
+        "label": "Hooks",
+        "link": {
+          "type": "generated-index",
+          "title": "Hooks",
+          "slug": "/efun/hooks/",
+          "description": "Join-point attachments: intercept call_other misses and object lifecycle events."
+        },
+        "items": [
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_attach",
+            "key": "efun/hooks/hook_attach",
+            "label": "hook_attach"
+          },
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_detach",
+            "key": "efun/hooks/hook_detach",
+            "label": "hook_detach"
+          },
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_list",
+            "key": "efun/hooks/hook_list",
+            "label": "hook_list"
+          },
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_proceed",
+            "key": "efun/hooks/hook_proceed",
+            "label": "hook_proceed"
+          },
+          {
+            "type": "doc",
+            "id": "efun/hooks/hook_query",
+            "key": "efun/hooks/hook_query",
+            "label": "hook_query"
+          }
+        ]
+      },
+      {
+        "type": "category",
         "key": "efun/http",
         "label": "HTTP Client",
         "link": {
@@ -1761,6 +1822,12 @@
           },
           {
             "type": "doc",
+            "id": "efun/internals/debug_break",
+            "key": "efun/internals/debug_break",
+            "label": "debug_break"
+          },
+          {
+            "type": "doc",
             "id": "efun/internals/debug_info",
             "key": "efun/internals/debug_info",
             "label": "debug_info"
@@ -1770,6 +1837,12 @@
             "id": "efun/internals/debug_levels",
             "key": "efun/internals/debug_levels",
             "label": "debug_levels"
+          },
+          {
+            "type": "doc",
+            "id": "efun/internals/debugger_attached",
+            "key": "efun/internals/debugger_attached",
+            "label": "debugger_attached"
           },
           {
             "type": "doc",
@@ -2458,9 +2531,27 @@
           },
           {
             "type": "doc",
+            "id": "efun/pcre/pcre_config",
+            "key": "efun/pcre/pcre_config",
+            "label": "pcre_config"
+          },
+          {
+            "type": "doc",
+            "id": "efun/pcre/pcre_convert",
+            "key": "efun/pcre/pcre_convert",
+            "label": "pcre_convert"
+          },
+          {
+            "type": "doc",
             "id": "efun/pcre/pcre_extract",
             "key": "efun/pcre/pcre_extract",
             "label": "pcre_extract"
+          },
+          {
+            "type": "doc",
+            "id": "efun/pcre/pcre_info",
+            "key": "efun/pcre/pcre_info",
+            "label": "pcre_info"
           },
           {
             "type": "doc",
@@ -2552,6 +2643,12 @@
             "id": "efun/promises/promise_create",
             "key": "efun/promises/promise_create",
             "label": "promise_create"
+          },
+          {
+            "type": "doc",
+            "id": "efun/promises/promise_info",
+            "key": "efun/promises/promise_info",
+            "label": "promise_info"
           },
           {
             "type": "doc",
@@ -2945,6 +3042,12 @@
             "id": "efun/system/function_profile",
             "key": "efun/system/function_profile",
             "label": "function_profile"
+          },
+          {
+            "type": "doc",
+            "id": "efun/system/function_profile_enable",
+            "key": "efun/system/function_profile_enable",
+            "label": "function_profile_enable"
           },
           {
             "type": "doc",
@@ -3359,6 +3462,12 @@
           },
           {
             "type": "doc",
+            "id": "apply/master/valid_debugger",
+            "key": "apply/master/valid_debugger",
+            "label": "valid_debugger"
+          },
+          {
+            "type": "doc",
             "id": "apply/master/valid_ffi",
             "key": "apply/master/valid_ffi",
             "label": "valid_ffi"
@@ -3368,6 +3477,12 @@
             "id": "apply/master/valid_hide",
             "key": "apply/master/valid_hide",
             "label": "valid_hide"
+          },
+          {
+            "type": "doc",
+            "id": "apply/master/valid_hook",
+            "key": "apply/master/valid_hook",
+            "label": "valid_hook"
           },
           {
             "type": "doc",
@@ -3392,6 +3507,12 @@
             "id": "apply/master/valid_override",
             "key": "apply/master/valid_override",
             "label": "valid_override"
+          },
+          {
+            "type": "doc",
+            "id": "apply/master/valid_pluralize",
+            "key": "apply/master/valid_pluralize",
+            "label": "valid_pluralize"
           },
           {
             "type": "doc",
@@ -3861,9 +3982,21 @@
           },
           {
             "type": "doc",
+            "id": "concepts/general/hooks",
+            "key": "concepts/general/hooks",
+            "label": "Hooks"
+          },
+          {
+            "type": "doc",
             "id": "concepts/general/tracing",
             "key": "concepts/general/tracing",
             "label": "Tracing"
+          },
+          {
+            "type": "doc",
+            "id": "concepts/general/debugger",
+            "key": "concepts/general/debugger",
+            "label": "LPC Debugger"
           }
         ]
       }
@@ -3952,6 +4085,18 @@
         "id": "cli/lpcc",
         "key": "cli/lpcc",
         "label": "lpcc — LPC compiler"
+      },
+      {
+        "type": "doc",
+        "id": "cli/lpcshell",
+        "key": "cli/lpcshell",
+        "label": "lpcshell — interactive LPC shell"
+      },
+      {
+        "type": "doc",
+        "id": "cli/lpcdbg",
+        "key": "cli/lpcdbg",
+        "label": "lpcdbg — interactive LPC debugger"
       },
       {
         "type": "doc",

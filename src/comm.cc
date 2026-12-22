@@ -720,8 +720,12 @@ static void process_input(interactive_t* ip, char* user_command) {
       // opcode would only fail again, blamed on whatever it reached).
       return;
     }
+#ifndef NO_ADD_ACTION
     ip->iflags &= ~HAS_PROCESS_INPUT;
     safe_parse_command(user_command, command_giver);
+#endif
+    // Without add_action there is no parser to fall back to: giving up on the
+    // apply over one failed command would leave the connection deaf.
     return;
   }
 

@@ -1,5 +1,7 @@
 void do_tests() {
 #ifdef __PROFILE_FUNCTIONS__
+  // Off unless the driver was started with --profile; testsuite-profile does.
+  if (function_profile_enable() == -1) return;
   mixed *hmm = function_profile(this_object());
   ASSERT(sizeof(hmm) == 1);
   ASSERT(hmm[0]["calls"]);

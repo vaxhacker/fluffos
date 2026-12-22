@@ -160,6 +160,19 @@ set_tests_properties(testsuite-debugger PROPERTIES
         LABELS "testsuite"
         RESOURCE_LOCK "fluffos_external_ports")
 
+# The per-function counters run only under --profile, so the runs above skip
+# their test.
+add_test(NAME testsuite-profile
+        COMMAND $<TARGET_FILE:driver> etc/config.test --profile
+                -ftest:single/tests/efuns/function_profile.lpc
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/testsuite")
+set_tests_properties(testsuite-profile PROPERTIES
+        PASS_REGULAR_EXPRESSION "Checks succeeded\\."
+        FAIL_REGULAR_EXPRESSION "\\[  FAILED  \\]"
+        TIMEOUT 120
+        LABELS "testsuite"
+        RESOURCE_LOCK "fluffos_external_ports")
+
 # do_move()'s cross-filesystem rename() fallback (copy_file() + unlink(),
 # src/packages/core/file.cc) only runs on EXDEV, which a single-filesystem
 # CI checkout never produces -- so nothing above exercises it. Force it via

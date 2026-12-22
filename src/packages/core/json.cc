@@ -28,6 +28,9 @@ class JsonValue {
   JsonValue(JsonValue&& other) noexcept : value(other.value) { other.value = const0u; }
   ~JsonValue() { free_svalue(&value, "JSON temporary"); }
 
+  // Hand the value to the VM: an efun returns it.
+  vm::Value release() { return vm::Value::take(&value); }
+
   void move_into(svalue_t* destination) {
     // Use the VM's out-of-line assignment for array item[1] tail slots too;
     // an inlined struct store trips object-size UBSan on that legacy layout.
@@ -270,12 +273,12 @@ class JsonEncoder {
 };
 }  // namespace
 
-void f_json_encode() {
+vm::Value f_json_encode(vm::EfunArgs& /*f*/, vm::Arg arg) {
   try {
-    const auto text = JsonEncoder().run(sp);
+    const auto text = JsonEncoder().run(arg.sv());
     JsonValue result;
     json_string(result, text);
-    result.move_into(sp);
+    return result.release();
   } catch (const json::exception& exception) {
     error("json_encode(): %s\n", exception.what());
   } catch (const std::bad_alloc&) {
@@ -283,16 +286,16 @@ void f_json_encode() {
   }
 }
 
-void f_json_decode() {
+vm::Value f_json_decode(vm::EfunArgs& /*f*/, vm::Arg arg) {
   try {
     const char* text;
     size_t size;
-    if (sp->type == T_BUFFER) {
-      text = reinterpret_cast<const char*>(sp->u.buf->item);
-      size = sp->u.buf->size;
+    if (arg.is(T_BUFFER)) {
+      text = reinterpret_cast<const char*>(arg.buffer()->item);
+      size = arg.buffer()->size;
     } else {
-      text = sp->u.string;
-      size = SVALUE_STRLEN(sp);
+      text = arg.string().c_str();
+      size = arg.string().size();
     }
     // The parser treats a literal NUL as end-of-input even with an iterator
     // range. Do not let trailing garbage after NUL pass the strict parse.
@@ -303,7 +306,7 @@ void f_json_decode() {
     if (!json::sax_parse(text, text + size, &decoder)) {
       error("json_decode(): invalid JSON.\n");
     }
-    decoder.result.move_into(sp);
+    return decoder.result.release();
   } catch (const json::exception& exception) {
     error("json_decode(): %s\n", exception.what());
   } catch (const std::bad_alloc&) {

@@ -13,6 +13,7 @@
 #include <climits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -124,12 +125,13 @@ bool allowed(const Url& url, object_t* caller) {
     if (lower(host) == url.authority) { found = true; break; }
   }
   if (!found || !caller || (caller->flags & O_DESTRUCTED)) return false;
-  copy_and_push_string(url.value.c_str());
-  push_object(caller);
-  auto* answer = safe_apply_master_ob(APPLY_VALID_HTTP, 2);
+  vm::Call call;
+  call.push(vm::Value::str_copy(url.value));
+  call.push(vm::Value::object(caller));
+  vm::CallResult answer = call.safe_apply_master(APPLY_VALID_HTTP);
   // master_approved deliberately allows bootstrap's -1; HTTP never does.
-  return answer != reinterpret_cast<svalue_t*>(-1) &&
-         master_approved(answer, "valid_http") && answer->type == T_NUMBER &&
+  return answer.status() != vm::CallResult::kNoMaster &&
+         master_approved(answer, "valid_http") && answer.is(T_NUMBER) &&
          answer->u.number == 1 && !(caller->flags & O_DESTRUCTED);
 }
 
@@ -706,17 +708,16 @@ void mark_http_requests() {
 }
 #endif
 
-void f_http_request() {
-  const int nargs = st_num_arg;
-  auto* args = sp - nargs + 1;
+vm::Value f_http_request(vm::EfunArgs& /*f*/, vm::StringArg address,
+                         std::optional<mapping_t*> opts) {
   auto request = std::make_unique<Request>();
   auto& r = *request;
-  if (!parse_url(string_value(args[0]), r.url)) error("http_request: invalid HTTP(S) URL.\n");
-  options(r, nargs == 2 ? args[1].u.map : nullptr);
+  if (!parse_url(std::string(address.view()), r.url)) error("http_request: invalid HTTP(S) URL.\n");
+  options(r, opts.value_or(nullptr));
   object_t* caller = current_object;
   bool approved = allowed(r.url, caller);
   r.fallback = rejection("connect", "Unable to construct HTTP response.");
-  r.promise = promise_alloc();
+  r.promise = promise_alloc(PromiseKind::kIo);
   r.caller = caller;
   add_ref(caller, "http request");
   r.id = ++next_id;
@@ -734,7 +735,5 @@ void f_http_request() {
   requests.emplace(r.id, std::move(request));
   if (!approved) fail(r, "denied", "HTTP request denied by access policy.");
   else queue(r);
-  pop_n_elems(nargs);
-  r.promise->ref++;
-  push_refed_promise(r.promise);
+  return vm::Value::addref(r.promise);
 }
